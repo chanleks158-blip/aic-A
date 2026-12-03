@@ -113,7 +113,10 @@ class PortRoadNetwork:
                 # 按安全限速估算通行耗时，窄口段附加小额审慎权重
                 guard_v_mps = max(2.0, (edge.speed_limit_kmh - 1.5) / 3.6)
                 narrow_penalty_s = 3.0 if (role == LogisticsVehicleRole.TRUCK and edge.min_clear_width_m < 3.6) else 0.0
-                step_time_s = edge.length_m / guard_v_mps + narrow_penalty_s
+                # 车辆扫掠外廓逼近固定障碍时优先选择有余量的相邻道路。
+                minimum_width = 3.1 if role == LogisticsVehicleRole.TRUCK else 2.45
+                clearance_cost = max(0.0, minimum_width-edge.min_clear_width_m)*edge.length_m*1.8
+                step_time_s = edge.length_m / guard_v_mps + narrow_penalty_s + clearance_cost
 
                 cand = cost_s + step_time_s
                 if cand < dist.get(nxt, float("inf")):
