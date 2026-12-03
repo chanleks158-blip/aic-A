@@ -278,7 +278,7 @@ class UrbanScenarioFSM:
                 )
 
             # 14/15 题：仅允许从左侧高速车道超车，严禁右侧低速道超车
-            if inp.allow_left_overtake and lead_dist < 18.0 and (lead_v or 0.0) < cruise_mps * 0.75:
+            if inp.allow_left_overtake and lead_dist < max(32.0, 5.0 * inp.ego_speed_mps) and (lead_v or 0.0) < cruise_mps * 0.75:
                 if self._is_left_lane_safe_for_overtake(inp):
                     return BehaviorDecision(
                         state=BehaviorState.LEFT_OVERTAKE,

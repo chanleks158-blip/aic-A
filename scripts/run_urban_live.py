@@ -384,6 +384,9 @@ def run_once() -> None:
     spool_thr = 0.0084
     spool_idle_s = 0.0
     cruise_thr = 0.0110
+    shift_release_frames = 0
+    turn_stall_s = 0.0
+    hill_throttle = 0.0
     smooth_brake = 0.0
     stationary_hold = False
     active_limit_kmh = 60.0
@@ -420,6 +423,9 @@ def run_once() -> None:
                 last_proj_idx = None
                 stationary_hold = False
                 active_limit_kmh = 60.0
+                turn_stall_s = 0.0
+                hill_throttle = 0.0
+                shift_release_frames = 0
                 if reset_after_recovery:
                     prev_yaw_rad = None
                     reset_after_recovery = False
@@ -534,11 +540,12 @@ def run_once() -> None:
                 goal_stop_dist = max(0.0, lx_to_end - 0.06)
 
             lane_key = lane_change.nearest(ego_x, ego_y, ego_yaw_rad) if lane_change else None
+            rule_x,rule_y,rule_yaw = lane_change.lane_pose(lane_key,ego_x,ego_y,ego_yaw_rad) if lane_change else (ego_x,ego_y,ego_yaw_rad)
             rule_inp = UrbanRuleInput(
                 scenario_name=sub_name,
-                ego_x=ego_x,
-                ego_y=ego_y,
-                ego_yaw_rad=ego_yaw_rad,
+                ego_x=rule_x,
+                ego_y=rule_y,
+                ego_yaw_rad=rule_yaw,
                 ego_speed_mps=ego_speed,
                 ego_length_m=ego_len,
                 ego_width_m=ego_wid,
@@ -759,9 +766,27 @@ def run_once() -> None:
                         cruise_thr = max(0.0100, cruise_thr - 0.012 * dt)
                     elif a_30hz < a_ref - 0.20:
                         # 仅当目标车速 > 5.0 m/s 才缓慢上探二/三档油门，否则停留一档 0.015 最稳
-                        thr_cap = 0.24 if target_v > 5.0 else first_gear_throttle_cap
+                        thr_cap = first_gear_throttle_cap
+                        if target_v > 5.0:
+                            thr_cap = 1.0 if allow_left_overtake else 0.24
+                            if is_continuous and target_v > 6.5:
+                                thr_cap = 1.0
                         ramp_rate = 0.040 if ego_speed > 4.6 else 0.0045
+                        if (allow_left_overtake or is_continuous) and ego_speed>4.65 and target_v>6.5 and abs(a_30hz)<0.4:
+                            ramp_rate = 0.24
                         cruise_thr = min(thr_cap, cruise_thr + ramp_rate * dt)
+                    # 一档平台约 4.78m/s；首次升档时持续大油门造成加速度尖峰。
+                    # 给出一个升档脉冲后先松油门，车速反馈进入二档再闭环补油。
+                    if allow_left_overtake or is_continuous:
+                        if shift_release_frames > 0:
+                            cruise_thr = 0.012
+                            shift_release_frames -= 1
+                        elif cruise_thr>=0.80 and 4.60<ego_speed<4.96:
+                            cruise_thr=0.82
+                            shift_release_frames=5
+                        elif a_30hz>1.0 and cruise_thr>0.65 and ego_speed>4.72:
+                            cruise_thr=0.012
+                            shift_release_frames=4
                     cmd.throttle = cruise_thr
             elif target_v < ego_speed - 0.08:
                 # 主动平滑减速（弯前降速 / 定点停靠逼近 / 跟车降速 / 红灯降速）：连续比例制动，绝不归零震荡
@@ -814,6 +839,9 @@ def run_once() -> None:
                     f"指令档位={cmd.gear.name} 原因={decision.reason}",
                     flush=True,
                 )
+                if lane_change:
+                    layout = [(obj.id, tuple(round(q,1) for q in world_to_vehicle_frame(ego_x,ego_y,ego_yaw_rad,obj.pos_x,obj.pos_y))) for obj in obstacles if obj.type.name=="CAR"]
+                    print(f"[超车观测] 车道={lane_key} 目标道={lane_change.destination} 变道中={lane_change.merging} 相对车辆={layout}",flush=True)
                 next_progress_report_s = now + 8.0
 
             rows.append(

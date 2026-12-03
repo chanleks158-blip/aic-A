@@ -16,7 +16,7 @@ class LiveLaneChange:
         self.destination = None
         self.merging = False
         self.merge_end = None
-        self.passed_ids = set()
+        self.original_blocker = None
 
     def nearest(self, x, y, yaw):
         best_d = float("inf")
@@ -34,6 +34,23 @@ class LiveLaneChange:
                     best, best_d = key, offset
         return best
 
+    def lane_pose(self, key, x, y, yaw):
+        if key not in self.lanes:
+            return x, y, yaw
+        best = None
+        points = self.lanes[key].path_points
+        for a,b in zip(points,points[1:]):
+            dx,dy=b.x-a.x,b.y-a.y
+            length=dx*dx+dy*dy
+            if length<0.001:
+                continue
+            t=max(0,min(1,((x-a.x)*dx+(y-a.y)*dy)/length))
+            px,py=a.x+t*dx,a.y+t*dy
+            candidate=(math.hypot(px-x,py-y),px,py,math.atan2(dy,dx))
+            if best is None or candidate[0]<best[0]:
+                best=candidate
+        return (best[1],best[2],best[3]) if best else (x,y,yaw)
+
     def adjacent(self, key, left):
         if key not in self.lanes:
             return None
@@ -41,8 +58,10 @@ class LiveLaneChange:
         border = lane.left_border if left else lane.right_border
         neighbor = lane.left_lane_id if left else lane.right_lane_id
         target = (key[0], neighbor)
-        if border.type.name == "DASH_LINE" and target in self.lanes:
-            return target
+        if target in self.lanes:
+            opposite = self.lanes[target].right_border if left else self.lanes[target].left_border
+            if border.type.name == "DASH_LINE" or (border.type.name in ("UNKNOWN", "NONE") and opposite.type.name == "DASH_LINE"):
+                return target
         return None
 
     @staticmethod
@@ -59,8 +78,20 @@ class LiveLaneChange:
     def update(self, x, y, yaw, objects, key, request_left, end_xy):
         if key is None or end_xy is None:
             return None
-        if self.merging and key == self.destination and world_to_vehicle_frame(x, y, yaw, *self.merge_end)[0] < 0.6:
-            self.merging = False
+        _,_,yaw = self.lane_pose(key,x,y,yaw)
+        if self.original_blocker:
+            cars=[o for o in objects if o.type.name in ("CAR","TRUCK","BUS")]
+            if cars:
+                ox,oy=self.original_blocker
+                nearby=min(cars,key=lambda o:math.hypot(o.pos_x-ox,o.pos_y-oy))
+                if math.hypot(nearby.pos_x-ox,nearby.pos_y-oy)<1.8:
+                    self.original_blocker=(nearby.pos_x,nearby.pos_y)
+        if self.merging:
+            remaining,side_error=world_to_vehicle_frame(x,y,yaw,*self.merge_end)
+            continuation = key[0]!=self.destination[0] and abs(side_error)<1.2
+            if remaining<0.6 and (key==self.destination or continuation):
+                self.merging=False
+                self.destination=key
         if self.merging:
             return None
         returning = not request_left and self.origin is not None and key != self.origin
@@ -73,12 +104,15 @@ class LiveLaneChange:
         width = (self.lanes[key].width + lane.width) / 2
         shift = width if request_left else -width
         traffic = self.traffic(objects, x, y, yaw, shift)
-        if any(-9 < pos < (12 if returning else 17) for pos in traffic):
+        if any((-3.0 if returning else -9.0) < pos < (7 if returning else 17) for pos in traffic):
             return None
         ahead = [pos for pos in self.traffic(objects, x, y, yaw, 0) if pos > 0]
-        if returning and any(obj.id in self.passed_ids and
-                             world_to_vehicle_frame(x, y, yaw, obj.pos_x, obj.pos_y)[0] > -6
-                             for obj in objects):
+        # 同类车辆在这个 SDK 中可能共享 id。右侧车道的实际纵横向间距直接来自本帧。
+        if returning and target==self.origin and self.original_blocker:
+            obstacle_ahead=world_to_vehicle_frame(x,y,yaw,*self.original_blocker)[0]
+            if obstacle_ahead> -1.0:
+                return None
+        if returning and any(-3.6 < pos < 32.0 for pos in traffic):
             return None
         if returning and ahead and min(ahead) < 23:
             return None
@@ -86,7 +120,21 @@ class LiveLaneChange:
         goal_fwd, goal_lat = world_to_vehicle_frame(x, y, yaw, *end_xy)
         if returning and (goal_lat > -width * 0.45 or goal_fwd < 4):
             return None
-        distance = min(17, max(8, min(ahead, default=24) - 4.8)) if request_left else 15
+        if returning:
+            visited={key,target}
+            while target != self.origin and abs(goal_lat-shift)>width*0.48:
+                other = self.adjacent(target,left=False)
+                if other is None or other in visited:
+                    break
+                next_shift = shift-(lane.width+self.lanes[other].width)/2
+                if abs(goal_lat-next_shift)>=abs(goal_lat-shift):
+                    break
+                if any(-6 < pos < 25 for pos in self.traffic(objects,x,y,yaw,next_shift)):
+                    break
+                visited.add(other)
+                target,lane,shift=other,self.lanes[other],next_shift
+        distance = (min(17, max(8, min(ahead, default=24) - 4.8)) if request_left
+                    else min(8+2.0*abs(shift), max(8,goal_fwd-0.5)))
         transition = generate_smooth_lane_change(x, y, yaw, shift, distance, tail_straight_m=1)
         last = transition[-1]
         pts = lane.path_points
@@ -95,13 +143,17 @@ class LiveLaneChange:
         path = resample_polyline([(w.x,w.y) for w in transition] + forward)
         if request_left and self.origin is None:
             self.origin = key
+            options=[]
+            for obj in objects:
+                fwd,lat=world_to_vehicle_frame(x,y,yaw,obj.pos_x,obj.pos_y)
+                if obj.type.name in ("CAR","TRUCK","BUS") and fwd>0 and abs(lat)<2:
+                    options.append((fwd,obj.pos_x,obj.pos_y))
+            if options:
+                _,ox,oy=min(options)
+                self.original_blocker=(ox,oy)
         if target == self.origin:
             self.origin = None
-        if request_left:
-            for obj in objects:
-                fwd, lat = world_to_vehicle_frame(x, y, yaw, obj.pos_x, obj.pos_y)
-                if obj.type.name in ("CAR","TRUCK","BUS") and abs(lat) < 2 and 0 < fwd < 20:
-                    self.passed_ids.add(obj.id)
+            self.original_blocker = None
         self.merge_end = (last.x, last.y)
         self.destination = target
         self.merging = True
