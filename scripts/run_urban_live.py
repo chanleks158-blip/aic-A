@@ -46,6 +46,8 @@ from src.driving.geometry import (
     vehicle_obb_corners,
     world_to_vehicle_frame,
 )
+from src.parking.geometric_planner import GeometricParkingPlanner, ParkingSlotSpec, ParkingType
+from src.planning.live_lane_change import LiveLaneChange
 from src.planning.scenario_fsm import (
     BehaviorState,
     ContinuousSceneRecoveryGuard,
@@ -217,6 +219,46 @@ def _check_metacar_ports_free(ports: Tuple[int, ...] = (5061, 5063)) -> List[int
     return busy
 
 
+def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase):
+    """按 SDK 位姿对齐已有几何规划器的后轴轨迹，选择与来车方向相接的库位朝向。"""
+    slots = [item for item in objects if enum_to_int(item.type) == int(ObstacleType.PARKING_SLOT)]
+    if not slots or end_xy is None:
+        return None
+    slot = min(slots, key=lambda obj: math.hypot(obj.pos_x - end_xy[0], obj.pos_y - end_xy[1]))
+    rear_offset = wheelbase / 2
+    x, y = ego_x - rear_offset * math.cos(yaw), ego_y - rear_offset * math.sin(yaw)
+    slot_yaw = math.radians(-slot.ori_z)
+    alignment = abs(math.cos(slot_yaw - yaw))
+    if alignment > 0.92:
+        kind = ParkingType.SLOPE_PARALLEL if abs(pitch) > 3 else ParkingType.PARALLEL
+    else:
+        kind = ParkingType.VERTICAL if alignment < 0.12 else ParkingType.IRREGULAR
+    planner = GeometricParkingPlanner()
+    choices = []
+    for heading in (slot_yaw, slot_yaw + math.pi):
+        for side in (True, False):
+            spec = ParkingSlotSpec(
+                kind, slot.pos_x - rear_offset * math.cos(heading),
+                slot.pos_y - rear_offset * math.sin(heading), heading, yaw,
+                slot.length, slot.width, pitch, side,
+            )
+            plan = planner.plan(x, y, spec)
+            approach, reverse = plan.segments
+            # 路径切线沿实际运动方向，换倒档时车头方向应连续。
+            heading_error = 1 - math.cos(reverse.waypoints[0].yaw_rad + math.pi - yaw)
+            approach_error = 1 - math.cos(approach.waypoints[-1].yaw_rad - yaw)
+            outside = ((ego_x - slot.pos_x) * math.cos(heading)
+                       + (ego_y - slot.pos_y) * math.sin(heading))
+            # 非平行库位应使车头朝向过道，以倒车入位。
+            facing = 0 if alignment > 0.92 or outside > 0 else 8
+            # 对两段路径上的车心包络检查邻车中心，优先采用既有规划器的净距校验。
+            neighbors = [(obj.pos_x, obj.pos_y) for obj in objects if
+                         enum_to_int(obj.type) in (int(ObstacleType.CAR), int(ObstacleType.TRUCK))]
+            clearance = planner.check_plan_clearance(plan, neighbors, min_clearance_m=0.1)
+            choices.append((4 * heading_error + 2 * approach_error + facing + (0 if clearance else 2), plan))
+    return min(choices, key=lambda item: item[0])[1]
+
+
 def run_once() -> None:
     import metacar  # type: ignore
 
@@ -282,6 +324,10 @@ def run_once() -> None:
     cached_path: List[Waypoint2D] = []
     last_proj_idx: Optional[int] = None
     last_sub_scene = ""
+    parking = None
+    parking_index = 0
+    last_element = None
+    reset_after_recovery = False
     is_continuous = len(getattr(static_data, "sub_scenes", []) or []) > 1
     rows: List[dict[str, Any]] = []
 
@@ -315,17 +361,37 @@ def run_once() -> None:
             ego = msg.main_vehicle
             sc = msg.scene_status
             sub_name = str(getattr(sc, "sub_scene_name", "") or "")
+            end_pt = getattr(sc, "end_point", None)
+            end_xy = (end_pt.x, end_pt.y) if end_pt is not None else None
+            element = (sub_name, end_xy)
 
-            if sub_name != last_sub_scene:
-                if last_sub_scene:
+            if element != last_element or reset_after_recovery:
+                if last_element is not None and element != last_element:
                     print(f"[场景元素切换] {last_sub_scene} -> {sub_name}", flush=True)
                 last_sub_scene = sub_name
+                last_element = element
+                parking = None
+                parking_index = 0
+                prev_yaw_rad = None
+                lane_change = LiveLaneChange(static_data.roads) if "超车" in sub_name else None
                 fsm.reset_for_new_element()
                 controller.reset(float(ego.speed))
                 cached_path = []
                 last_proj_idx = None
                 stationary_hold = False
                 active_limit_kmh = 60.0
+                if reset_after_recovery:
+                    prev_yaw_rad = None
+                    reset_after_recovery = False
+                next_progress_report_s = now
+                if "泊车" in sub_name:
+                    slots = [
+                        (round(obj.pos_x, 2), round(obj.pos_y, 2), round(obj.ori_z, 2),
+                         round(obj.length, 2), round(obj.width, 2))
+                        for obj in msg.obstacles
+                        if enum_to_int(obj.type) == int(ObstacleType.PARKING_SLOT)
+                    ]
+                    print(f"[泊车观测] 场景={sub_name} 车位 (x, y, 航向, 长, 宽)={slots}", flush=True)
 
             ego_x, ego_y = float(pose.pos_x), float(pose.pos_y)
             ego_yaw_rad = conv.ori_z_deg_to_math_yaw_rad(float(pose.ori_z))
@@ -377,7 +443,6 @@ def run_once() -> None:
                 msg, ego_x, ego_y, ego_yaw_rad, sub_name, static_data.roads
             )
 
-            end_pt = getattr(sc, "end_point", None)
             dist_to_end = distance_2d(ego_x, ego_y, float(end_pt.x), float(end_pt.y)) if end_pt is not None else None
             lx_to_end: Optional[float] = None
             if end_pt is not None:
@@ -428,6 +493,7 @@ def run_once() -> None:
             if need_exact_stop_5s and lx_to_end is not None and dist_to_end is not None and dist_to_end < 20.0:
                 goal_stop_dist = max(0.0, lx_to_end - 0.06)
 
+            lane_key = lane_change.nearest(ego_x, ego_y, ego_yaw_rad) if lane_change else None
             rule_inp = UrbanRuleInput(
                 scenario_name=sub_name,
                 ego_x=ego_x,
@@ -446,9 +512,18 @@ def run_once() -> None:
                 is_unprotected_left_or_t_junction=is_unprotected,
                 intersection_exit_clear_length_m=exit_clear,
                 allow_left_overtake=allow_left_overtake,
+                left_lane_exists_and_dash=bool(lane_change and lane_change.adjacent(lane_key, True)),
                 obstacles=obstacles,
             )
             decision = fsm.decide(rule_inp, dt_s=dt)
+
+            if lane_change:
+                change_path = lane_change.update(ego_x, ego_y, ego_yaw_rad, obstacles, lane_key,
+                                                 decision.request_lane_shift_m > 0, end_xy)
+                if change_path:
+                    print(f"[车道切换] {lane_key} -> {lane_change.destination}", flush=True)
+                    cached_path = change_path
+                    last_proj_idx = None
 
             # 跟车/紧急停止目标速度融合
             target_v = decision.target_speed_mps
@@ -462,6 +537,31 @@ def run_once() -> None:
             # 常规稳健提速上限：直道/缓弯 10.0 m/s (36 km/h)，兼顾不超时与极低加速度
             target_v = min(target_v, 10.0, decision.speed_limit_mps)
 
+            parking_active = "泊车" in sub_name
+            if parking_active and parking is None:
+                parking = _parking_plan(raw_obs_list, end_xy, ego_x, ego_y, ego_yaw_rad, pitch_deg, lat_params.wheelbase_m)
+                if parking:
+                    print(f"[泊车路径] 类型={parking.slot.slot_type.value} 朝向={math.degrees(parking.slot.slot_yaw_rad):.1f} 准备点={parking.segments[0].waypoints[-1]} 目标后轴={parking.segments[-1].waypoints[-1]}", flush=True)
+            parking_reverse = False
+            park_remaining = None
+            track_x, track_y = ego_x, ego_y
+            if parking:
+                segment = parking.segments[parking_index]
+                parking_reverse = segment.reverse
+                track_x -= lat_params.wheelbase_m * 0.5 * math.cos(ego_yaw_rad)
+                track_y -= lat_params.wheelbase_m * 0.5 * math.sin(ego_yaw_rad)
+                cached_path = segment.waypoints
+                end = cached_path[-1]
+                park_remaining = max(0.0, (end.x - track_x) * math.cos(end.yaw_rad) + (end.y - track_y) * math.sin(end.yaw_rad))
+                target_v = min(segment.target_speed_mps, math.sqrt(2.0 * max(0, park_remaining - 0.045)))
+                decision.force_hold_stop = park_remaining < 0.09
+                decision.reason = segment.name
+                if decision.force_hold_stop and abs(ego_speed) < 0.06 and parking_index + 1 < len(parking.segments):
+                    parking_index += 1
+                    last_proj_idx = None
+                    controller.reset()
+                    print(f"[泊车换挡] t={now:.2f}s 前移已停稳，进入倒车段", flush=True)
+
             # 连续场景异常卡死自恢复检查
             if is_continuous:
                 intentional_wait = decision.state in (
@@ -473,7 +573,7 @@ def run_once() -> None:
                     BehaviorState.EMERGENCY_STOP_5M,
                 )
                 rec_act = recovery.update(
-                    element_id=sub_name or "elem",
+                    element_id=repr(element),
                     speed_mps=ego_speed,
                     is_intentional_wait=intentional_wait,
                     element_used_time_s=float(getattr(sc, "used_time", now)),
@@ -484,15 +584,17 @@ def run_once() -> None:
                 if rec_act == "RETRY":
                     print(f"[自动恢复] 触发官方 retry_level(): {sub_name}", flush=True)
                     api.retry_level()
+                    reset_after_recovery = True
                 elif rec_act == "SKIP":
                     print(f"[自动恢复] 重开次数耗尽，触发官方 skip_level(): {sub_name}", flush=True)
                     api.skip_level()
+                    reset_after_recovery = True
 
             if cached_path:
                 # 统一采用“前轴 Stanley + 窗口平滑曲率前馈”：直道 5mm 对中，弯道配合 Catmull-Rom 样条彻底零压线！
                 cmd, proj = controller.step(
-                    ego_x=ego_x,
-                    ego_y=ego_y,
+                    ego_x=track_x,
+                    ego_y=track_y,
                     ego_yaw_rad=ego_yaw_rad,
                     speed_mps=ego_speed,
                     path=cached_path,
@@ -500,10 +602,22 @@ def run_once() -> None:
                     speed_limit_mps=decision.speed_limit_mps,
                     dt_s=dt,
                     pitch_deg=pitch_deg,
-                    use_stanley=True,
+                    reverse=parking_reverse,
+                    use_stanley=not bool(parking),
                     force_hold_stop=decision.force_hold_stop,
                     hint_index=last_proj_idx,
                 )
+                if parking_reverse:
+                    # [Student-Design-Point] 用实测倒车转向增益跟踪既有圆弧，在库心使用车位本身的朝向。
+                    end_yaw = parking.slot.slot_yaw_rad
+                    tangent = cached_path[proj.nearest_index].yaw_rad + math.pi
+                    remaining_s = cached_path[-1].s_m - proj.s_m
+                    ref = cached_path[min(proj.nearest_index + 1, len(cached_path) - 1)]
+                    curve = ref.curvature
+                    if remaining_s < 0.65:
+                        tangent = end_yaw - curve * remaining_s
+                    yaw_error = math.atan2(math.sin(tangent-ego_yaw_rad), math.cos(tangent-ego_yaw_rad))
+                    cmd.steering = max(-1, min(1, (curve + 0.95*yaw_error - 0.32*proj.lateral_error_m)/0.265))
                 last_proj_idx = proj.nearest_index
                 # 前方 18m 曲率预瞄限速：急弯(R=3m直角弯等)提前平滑降至 ~2.5 m/s，压住横向加速度 <= 2.2 m/s²
                 v_curve_ahead = _compute_lookahead_curve_speed(cached_path, proj.nearest_index)
@@ -541,6 +655,13 @@ def run_once() -> None:
                 exact_d_rem <= 0.12
                 or (ego_speed > 0.15 and exact_d_rem <= (ego_speed * ego_speed) / (2.0 * 1.45) + 0.25)
             )
+            if park_remaining is not None:
+                exact_d_rem = park_remaining
+                exact_stop_active = park_remaining <= 0.10 or (abs(ego_speed) > 0.15 and park_remaining <= ego_speed ** 2 / 2.9 + 0.08)
+            signed_speed = ego_speed
+            if parking_reverse:
+                ego_speed = abs(ego_speed)
+                a_30hz = abs(signed_speed) / signed_speed * a_30hz if abs(signed_speed) > 0.001 else a_30hz
             should_stop = decision.force_hold_stop or target_v < 0.08 or exact_stop_active
             if not should_stop:
                 stationary_hold = False
@@ -625,6 +746,9 @@ def run_once() -> None:
                 else:
                     cmd.throttle = max(0.0085, uphill_throttle) if (ego_speed < target_v and a_30hz <= 0.35) else 0.0
 
+            if parking_reverse and cmd.gear != GearMode.PARKING:
+                cmd.gear = GearMode.REVERSE
+            ego_speed = signed_speed
             api.set_vehicle_control(to_metacar_vehicle_control(cmd))
 
             if now >= next_progress_report_s:
@@ -694,7 +818,8 @@ def run_once() -> None:
         try:
             roads = getattr(static_data, "roads", None) or []
             lane_widths = sorted({round(float(ln.width), 2) for rd in roads for ln in (getattr(rd, "lanes", None) or [])})
-            border_pts: List[Tuple[str, float, float]] = []
+            border_grid: dict[tuple[int, int], list[tuple[str, float, float]]] = {}
+            search_range_m = 4.0
             for rd in roads:
                 for ln in getattr(rd, "lanes", None) or []:
                     for side_name, b_attr in (("L", "left_border"), ("R", "right_border")):
@@ -704,21 +829,26 @@ def run_once() -> None:
                         b_type = enum_to_int(getattr(b_obj, "type", 0), 0)
                         if b_type in (1, 2, 3):  # MIDDLE_LINE, SIDE_LINE, SOLID_LINE
                             for p in getattr(b_obj, "path_points", None) or []:
-                                border_pts.append((f"{side_name}_T{b_type}", float(p.x), float(p.y)))
-            if border_pts and rows:
+                                bx, by = float(p.x), float(p.y)
+                                tile = (math.floor(bx / search_range_m), math.floor(by / search_range_m))
+                                border_grid.setdefault(tile, []).append((f"{side_name}_T{b_type}", bx, by))
+            if border_grid and rows:
                 min_b_dist = 999.0
                 worst_info = ""
                 for r in rows[::3]:
                     yaw_r = conv.ori_z_deg_to_math_yaw_rad(float(r["ori_z"]))
                     corners = vehicle_obb_corners(float(r["x"]), float(r["y"]), yaw_r, 4.814, 2.18)
                     for ci, (cx, cy) in enumerate(corners):
-                        for btag, bx, by in border_pts:
-                            if abs(cx - bx) > 4.0 or abs(cy - by) > 4.0:
-                                continue
-                            d = math.hypot(cx - bx, cy - by)
-                            if d < min_b_dist:
-                                min_b_dist = d
-                                worst_info = f"step={r['step']} corner={ci} {btag} xy=({r['x']},{r['y']}) lat={r['lat_err']}"
+                        tile_x, tile_y = math.floor(cx / search_range_m), math.floor(cy / search_range_m)
+                        for nx in range(tile_x - 1, tile_x + 2):
+                            for ny in range(tile_y - 1, tile_y + 2):
+                                for btag, bx, by in border_grid.get((nx, ny), ()):
+                                    if abs(cx - bx) > search_range_m or abs(cy - by) > search_range_m:
+                                        continue
+                                    d = math.hypot(cx - bx, cy - by)
+                                    if d < min_b_dist:
+                                        min_b_dist = d
+                                        worst_info = f"step={r['step']} corner={ci} {btag} xy=({r['x']},{r['y']}) lat={r['lat_err']}"
                 border_audit_msg = f"车道宽={lane_widths} | 车身四角距实/边线最近={min_b_dist:.3f}m ({worst_info})"
         except Exception:
             pass
