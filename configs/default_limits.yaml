@@ -1,0 +1,56 @@
+# Team_A 规则派生安全阈值与运动学护栏配置
+# 来源依据：《AIC·智能驾驶感知与决策仿真专项赛竞赛规则及作品提交要求》（50页版）
+# 注意：以下为安全裕度工程配置（非训练题坐标硬编码），学生可根据真实SDK标定微调
+
+urban_road:
+  # 附件一 P5 & 附件二 P15：无特别说明默认限速 60 km/h (16.67 m/s)，超速扣10分
+  rule_speed_limit_kmh: 60.0
+  guard_target_max_speed_kmh: 52.0   # 预留 8 km/h 防超调裕度
+  # 平顺加分红线：|a| <= 5.0 m/s^2 每题/每元素 +10 分
+  rule_max_abs_accel_mps2: 5.0
+  guard_max_abs_accel_mps2: 4.0      # 限制纵向加减速幅值保住 270+460=730 分平顺加分
+  # 停止与跟车精度（P6-P7, P10-P14）
+  stop_hold_seconds: 5.0             # 规则要求保持 5s（工程建议稳定保持 5.3s 防计时抖动）
+  stop_pos_free_error_m: 0.20        # e <= 0.2m 不扣分
+  guard_stop_target_tol_m: 0.12      # 控制目标收敛误差
+  follow_min_gap_m: 5.0              # 小于 5m 扣 20 分
+  guard_follow_target_gap_m: 5.8     # 跟随目标中心间距（需在SDK接入后确认中心点 vs 车头车尾口径）
+  emergency_stop_target_gap_m: 5.0   # 04题要求停在距前车中心点 5m 处（误差 >0.2m 扣分）
+  red_light_detect_zone_m: 10.0      # 车头距停止线 10m 进入检测区
+  red_light_stop_window_m: [0.0, 3.0]
+  guard_red_light_stop_target_m: 1.5 # 对准距停止线 1.5m 处停稳
+  continuous_scene:
+    max_retry_per_element: 2         # 防止单元素无限重开耗尽整局时间
+    allow_auto_skip_on_deadlock: true # 仅当连续重开达上限仍卡死、且后续剩余分值更高时启用
+
+multimodal_vla:
+  # 附件三 P34 & P37：通用驾驶扣分规则（超速>30km/h扣50，|a|>5m/s²扣50，碰撞扣100）
+  rule_speed_limit_kmh: 30.0
+  guard_target_max_speed_kmh: 25.0   # 严格压在 25 km/h 以下，杜绝 50 分超速罚单
+  rule_max_abs_accel_mps2: 5.0
+  guard_max_abs_accel_mps2: 3.5
+  text_nav_timeout_s: 100.0
+  text_nav_bonus_threshold_s: 40.0
+  building_entry_box_size_m: 8.0     # 楼门口 8m x 8m 目标区
+  inspection_bonus_threshold_s: 200.0
+
+logistics_advanced:
+  # 附件四 P38-P43：本科组·进阶版（600s 时限，3项直接归零红线）
+  session_timeout_s: 600.0
+  time_bonus_base_s: 300.0
+  rule_global_speed_limit_kmh: 60.0  # 持续 >60km/h 达 0.5s 扣 50
+  guard_global_max_speed_kmh: 50.0
+  rule_slow_zone_limit_kmh: 15.0     # 中横路/北侧东西向道路持续 >15.5km/h 达 0.5s 扣 50
+  guard_slow_zone_max_speed_kmh: 13.5
+  rule_max_abs_accel_mps2: 5.0       # 持续 >5.0m/s² 达 0.5s 扣 50
+  guard_max_abs_accel_mps2: 3.8
+  truck_width_m: 2.50
+  min_gate_clear_width_m: 3.17       # 最窄水马净宽 3.17m，双侧总余量 0.67m
+  central_junction_mutex_radius_m: 6.0 # 未获官方授权严禁运输车进入 6m 互斥区（否则直接归零）
+  guard_mutex_wait_buffer_m: 8.5     # 未获授权前在距路口中心 >=8.5m 安全线外停车等待
+  obstacle_scan_radius_m: 10.0       # 三信号确认后进入动态路障 10m 范围扫描
+  waypoint_o_radius_m: 3.0
+  waypoint_o_hold_s: 0.5             # 工程建议保持 >=0.8s
+  berth_delivery_radius_m: 3.0       # D/E 泊位中心 3m 停稳提交
+  map_boundary_zero_limit_m: 1.0     # 超出地图边界 >1.0m 持续 >=1.0s 直接归零
+  guard_map_boundary_margin_m: 0.5   # 轨迹规划内缩安全边界

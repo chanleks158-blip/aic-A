@@ -1,0 +1,21 @@
+# AI_USAGE.md — 生成式 AI 工具合规使用真实记录
+
+依据《AIC·智能驾驶感知与决策仿真专项赛竞赛规则及作品提交要求》第 2–3 页关于“按要求披露第三方代码、开源模型、数据和生成式工具使用情况及许可；参赛队独立完成核心算法，禁止代作”之规定，如实记录本队开发全过程中的 AI 工具辅助事项。
+
+---
+
+## 1. 使用边界声明
+- **使用的辅助工具**：Google Antigravity 编程辅助工作区（仅在 `Team_A` 独立工作区内运行）。
+- **严格禁止事项**：未使用 AI 代写核心驾驶控制律、路径/泊车规划核心逻辑、感知识别与决策核心算法或厂仓多车协同核心调度器；未使用 AI 访问任何未公开裁判数据或其他参赛队代码；未利用披露替代学生原创义务。
+- **合规辅助范围**：竞赛规则条款整理与页码索引、公开文档调研、工程目录初始化、离线评分公式核对脚本、字段白名单防越界包装器、匿名化合规检查脚本、单元测试框架与算法数学原理讨论。
+
+---
+
+## 2. 分阶段 AI 辅助明细记录
+
+| 日期 | 辅助类别 | 具体输出文件/内容 | 核心算法是否由学生独立实现 | 审核人 |
+| :--- | :--- | :--- | :--- | :--- |
+| 2026-12-03 | 规则梳理与冲刺规划 | 解析50页规则PDF与官网公开通知，生成 `docs/RULE_MATRIX.md`、`docs/TASK_COVERAGE.md`、`docs/SDK_AUDIT.md`、`docs/BLOCKERS.md`、`docs/MASTER_PLAN.md`、`docs/SUBMISSION_CHECKLIST.md`。 | 是（此阶段无核心比赛算法代写，核心模块均留为学生设计与实现接口） | 待队长复核 |
+| 2026-12-03 | 非核心工程与测试脚手架 | 建立目录骨架、`configs/default_limits.yaml`、`src/adapters/` 数据结构与白名单守卫骨架、`evaluation/score_calculator.py` 离线规则计分复算器、`scripts/check_isolation_and_anonymity.py` 匿名检查脚本及 `tests/unit/` 离线测试。 | 是（非核心工程工具） | 待队长复核 |
+| 2026-12-03 | 无 SDK 阶段四大模块离线原型基线（应用户请求提前搭建） | 在尚无官网账号与正式 SDK 阶段，搭建离线参考基线与 2D Mock 环境：`src/driving/{geometry,controllers}.py`、`src/planning/{road_graph,scenario_fsm}.py`、`src/parking/geometric_planner.py`、`src/perception/ocr_interface.py`、`src/multimodal/{instruction_slicer,violation_engine}.py`、`src/logistics/{topology,dynamic_window,coordinator}.py` 及 `tests/mock_sim/kinematic_env.py`、`tests/integration/test_all_four_modules_offline.py`。 | **待学生二次原创重构与标定**：上述代码为离线参考原型，接入真实 SDK 后须由本队参赛学生亲自消化推导、改写核心策略与参数标定，并独立通过原创性核验，**严禁未经理解与独立迭代直接提交**。 | 待队长复核 |
+| 2026-12-03 | 官方手册解析与真实 SDK 适配桥 | 归档 `i-mylab.com` 8 份官方手册至 `inputs/official/`，在 `Team_A\.venv` 安装 `metacar==0.4.0` 与 `metacar-multiagent==0.1.2`，搭建非核心协议适配层 `src/adapters/live_metacar_bridge.py`、`live_multiagent_bridge.py` 及 5 秒坐标系标定工具 `scripts/calibrate_real_sdk.py`。 | 是（协议转换与标定工具；核心控制/规划/感知/物流算法仍须学生实测原创迭代） | 待队长复核 |

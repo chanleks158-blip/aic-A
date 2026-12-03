@@ -1,0 +1,13 @@
+# Team_A 独立虚拟环境精确依赖清单（Python >= 3.9，当前已实测于 Python 3.10.9）
+# 已核验官方 SDK：metacar==0.4.0（单车/连续/VLA）与 metacar-multiagent==0.1.2（多车协同）
+
+metacar==0.4.0
+metacar-multiagent==0.1.2
+numpy>=1.24.0
+scipy>=1.10.0
+PyYAML>=6.0
+pydantic>=2.0.0
+pytest>=7.4.0
+
+# --- 后续攻克 VLA 视觉图像时再按镜像许可决定是否启用的轻量离线 OCR ---
+# rapidocr-onnxruntime  # Apache-2.0 许可，CPU 离线毫秒级识别
