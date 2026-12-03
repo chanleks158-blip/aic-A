@@ -56,12 +56,31 @@ from src.planning.scenario_fsm import (
 )
 
 
+def _platform_timeout_reset(previous_used, used, time_limit, element_age, jumped):
+    """仅在当前元素已稳定运行且接近时限时确认超时传送。"""
+    if previous_used is None or element_age < 8 or time_limit <= 0:
+        return False
+    near_deadline = max(previous_used, element_age) >= time_limit - 3
+    return near_deadline and (jumped or used < previous_used - 3)
+
+
 def _extract_xy_path(static_data: Any, msg: Any) -> List[Tuple[float, float]]:
     # 优先使用全路段 1m 密集平滑的 static_data.route（具备完整前后文，无动态 trajectory 短截断与稀疏 6m 折线跳变）
     route = getattr(static_data, "route", None) or []
-    if len(route) >= 2:
-        return [(float(p.x), float(p.y)) for p in route]
     traj = getattr(msg, "trajectory", None) or []
+    if len(route) >= 2:
+        points=[(float(p.x), float(p.y)) for p in route]
+        if len(getattr(static_data,"sub_scenes",[]) or [])>1 and len(traj)>=3:
+            # 局部轨迹提供当前行驶方向，避免整个连续布局在同一路口多次交叉时接到另一段。
+            local=[(p.x,p.y) for p in traj[:18]]
+            near=[i for i,point in enumerate(points) if math.dist(point,local[0])<3]
+            if near:
+                def mismatch(index):
+                    return sum(math.dist(points[min(len(points)-1,index+k)],local[k])
+                               for k in range(0,len(local),3))
+                first=min(near,key=mismatch)
+                return points[max(0,first-10):]
+        return points
     if len(traj) >= 2:
         return [(float(p.x), float(p.y)) for p in traj]
     return []
@@ -240,7 +259,7 @@ def _swept_clearance(plan, neighbors, rear_offset):
     return minimum
 
 
-def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase):
+def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase, scene_name=""):
     """按 SDK 位姿对齐已有几何规划器的后轴轨迹，选择与来车方向相接的库位朝向。"""
     slots = [item for item in objects if enum_to_int(item.type) == int(ObstacleType.PARKING_SLOT)]
     if not slots or end_xy is None:
@@ -254,6 +273,13 @@ def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase):
         kind = ParkingType.SLOPE_PARALLEL if abs(pitch) > 3 else ParkingType.PARALLEL
     else:
         kind = ParkingType.VERTICAL if alignment < 0.12 else ParkingType.IRREGULAR
+    if "垂直" in scene_name:
+        kind = ParkingType.VERTICAL
+        along = slot_yaw + math.pi/2
+        yaw = along if math.cos(along-yaw)>=0 else along+math.pi
+    elif "平行" in scene_name:
+        kind = ParkingType.PARALLEL
+        yaw = slot_yaw if math.cos(slot_yaw-yaw)>=0 else slot_yaw+math.pi
     planner = GeometricParkingPlanner()
     choices = []
     for heading in (slot_yaw, slot_yaw + math.pi):
@@ -322,6 +348,9 @@ def run_once() -> None:
     api = metacar.SceneAPI()
     api.connect()
     static_data = api.get_scene_static_data()
+    if getattr(static_data, "vla_extension", None) is not None:
+        from scripts.run_vla_live import run_session
+        return run_session(api, static_data)
     print(
         f"[已握手连接] roads={len(static_data.roads)}, route_pts={len(static_data.route)}, "
         f"sub_scenes={[s.name for s in static_data.sub_scenes]}",
@@ -368,8 +397,22 @@ def run_once() -> None:
     parking_index = 0
     last_element = None
     reset_after_recovery = False
+    previous_xy = None
+    skip_pending = None
+    failed_at = {}
+    element_started_at = 0.0
+    previous_used = None
+    recovery_wait_until = 0.0
     is_continuous = len(getattr(static_data, "sub_scenes", []) or []) > 1
     rows: List[dict[str, Any]] = []
+    run_dir = PROJECT_ROOT / "experiments" / "runs"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if is_continuous:
+        import json
+        geometry_path=run_dir/f"urban_route_{datetime.now():%Y%m%d_%H%M%S}_{os.getpid()}.json"
+        geometry_path.write_text(json.dumps([(p.x,p.y) for p in static_data.route]),encoding="utf-8")
+    partial_csv = run_dir / f"pending_{datetime.now():%Y%m%d_%H%M%S}_{os.getpid()}.csv"
+    saved_rows = 0
 
     t0 = time.perf_counter()
     prev_t = t0
@@ -408,7 +451,22 @@ def run_once() -> None:
             end_xy = (end_pt.x, end_pt.y) if end_pt is not None else None
             element = (sub_name, end_xy)
 
-            if element != last_element or reset_after_recovery:
+            jumped = previous_xy is not None and math.dist(previous_xy, (pose.pos_x,pose.pos_y)) > 4.0
+            previous_xy = (pose.pos_x,pose.pos_y)
+            used = float(getattr(sc, "used_time", 0.0))
+            time_limit = float(getattr(sc, "time_limit", 0.0))
+            if element != last_element:
+                element_started_at = now
+                skip_pending = None
+                recovery_wait_until = now + 3.0
+            elif (is_continuous and now >= recovery_wait_until and skip_pending != element
+                  and _platform_timeout_reset(previous_used, used, time_limit, now-element_started_at, jumped)):
+                api.skip_level()
+                skip_pending = element
+                print(f"[自动恢复] {sub_name} 超时回到起点，调用一次官方 skip_level() "
+                      f"已用={previous_used:.1f}s 时限={time_limit:.1f}s", flush=True)
+            previous_used = used
+            if element != last_element or reset_after_recovery or (is_continuous and jumped):
                 if last_element is not None and element != last_element:
                     print(f"[场景元素切换] {last_sub_scene} -> {sub_name}", flush=True)
                 last_sub_scene = sub_name
@@ -472,6 +530,8 @@ def run_once() -> None:
                 if len(raw_xy) >= 2:
                     cached_path = resample_polyline(raw_xy, step_m=0.5)
                     last_proj_idx = None
+                    if is_continuous and math.hypot(raw_xy[0][0]-ego_x,raw_xy[0][1]-ego_y)<20:
+                        last_proj_idx = 0
 
             obstacles = convert_obstacles_from_metacar(msg)
             raw_obs_list = getattr(msg, "obstacles", []) or []
@@ -506,7 +566,7 @@ def run_once() -> None:
                             tuple(road.predecessor_ids),
                             tuple(road.successor_ids),
                             [(round(point.x, 2), round(point.y, 2)) for point in road.stop_line],
-                            [(lane.id, lane.left_lane_id, lane.left_border.type.name) for lane in road.lanes],
+                            [(lane.id, lane.left_lane_id, lane.left_border.type.name, lane.right_lane_id, lane.right_border.type.name) for lane in road.lanes],
                         )
                         for road in static_data.roads
                     ]
@@ -613,8 +673,8 @@ def run_once() -> None:
                     print(f"[泊车换挡] t={now:.2f}s 前移已停稳，进入倒车段", flush=True)
 
             # 连续场景异常卡死自恢复检查
-            if is_continuous:
-                intentional_wait = decision.state in (
+            if is_continuous and element != skip_pending and now >= recovery_wait_until:
+                intentional_wait = (decision.force_hold_stop or target_v<0.10) and decision.state in (
                     BehaviorState.STOP_HOLD_5S,
                     BehaviorState.RED_LIGHT_STOP,
                     BehaviorState.GREEN_BLOCKED_WAIT,
@@ -626,18 +686,27 @@ def run_once() -> None:
                     element_id=repr(element),
                     speed_mps=ego_speed,
                     is_intentional_wait=intentional_wait,
-                    element_used_time_s=float(getattr(sc, "used_time", now)),
+                    element_used_time_s=0.0 if abs(ego_speed) >= 0.35 else float(getattr(sc, "used_time", now)),
                     element_time_limit_s=float(getattr(sc, "time_limit", 100.0)),
                     dt_s=dt,
                     remaining_elements_count=1,
                 )
+                if rec_act=="RETRY" and abs(ego_speed)<0.15 and target_v>0.5:
+                    location=(ego_x,ego_y)
+                    if element in failed_at and math.dist(failed_at[element],location)<2.0:
+                        print(f"[相同停滞位置] {sub_name} 已重试且仍在原处，记录本段并继续",flush=True)
+                        rec_act="SKIP"
+                    failed_at[element]=location
                 if rec_act == "RETRY":
                     print(f"[自动恢复] 触发官方 retry_level(): {sub_name}", flush=True)
                     api.retry_level()
+                    element_started_at = now
+                    recovery_wait_until = now + 3.0
                     reset_after_recovery = True
                 elif rec_act == "SKIP":
                     print(f"[自动恢复] 重开次数耗尽，触发官方 skip_level(): {sub_name}", flush=True)
                     api.skip_level()
+                    skip_pending = element
                     reset_after_recovery = True
 
             if cached_path:
@@ -818,6 +887,25 @@ def run_once() -> None:
                 else:
                     cmd.throttle = max(0.0085, uphill_throttle) if (ego_speed < target_v and a_30hz <= 0.35) else 0.0
 
+            if (is_continuous and not parking_active and pitch_deg>3 and not should_stop
+                    and cmd.gear==GearMode.DRIVE and target_v>ego_speed+0.12):
+                # 二档进入长坡时，仅给一档起步油门会溜坡。按有符号车速及实测加速度闭环补扭矩。
+                desired=min(1.2,max(0.3,(target_v-ego_speed)*0.6))
+                hill_throttle=min(0.34,max(0.014,hill_throttle+
+                                    0.045*dt*max(-4,min(4,desired-a_30hz))))
+                if a_30hz<2:
+                    cmd.throttle=max(cmd.throttle,hill_throttle)
+                    cmd.brake=0.0
+            else:
+                hill_throttle=0.0
+            if (is_continuous and not parking_active and cmd.gear==GearMode.DRIVE
+                    and target_v>1 and abs(ego_speed)<0.18 and abs(cmd.steering)>0.40 and cmd.brake==0):
+                turn_stall_s += dt
+                if turn_stall_s>1.5 and a_30hz<0.25:
+                    cmd.throttle=max(cmd.throttle,min(0.041,0.012+(turn_stall_s-1.5)*0.006))
+            else:
+                turn_stall_s=0.0
+
             if parking_reverse and cmd.gear != GearMode.PARKING:
                 cmd.gear = GearMode.REVERSE
                 if pitch_deg > 3 and park_remaining is not None:
@@ -887,6 +975,13 @@ def run_once() -> None:
                     ) if step_idx % 30 == 0 else "",
                 }
             )
+            if len(rows)-saved_rows >= 150:
+                with partial_csv.open("a", newline="", encoding="utf-8") as f:
+                    writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+                    if saved_rows == 0:
+                        writer.writeheader()
+                    writer.writerows(rows[saved_rows:])
+                    saved_rows = len(rows)
     finally:
         total_t = max(1e-3, rows[-1]["t"] if rows else 1.0)
         avg_fps = len(rows) / total_t
@@ -895,10 +990,12 @@ def run_once() -> None:
         csv_path = PROJECT_ROOT / "experiments" / "runs" / f"live_{safe_name}_{ts}.csv"
         csv_path.parent.mkdir(parents=True, exist_ok=True)
         if rows:
-            with csv_path.open("w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-                writer.writeheader()
-                writer.writerows(rows)
+            with partial_csv.open("a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+                if saved_rows == 0:
+                    writer.writeheader()
+                writer.writerows(rows[saved_rows:])
+            partial_csv.replace(csv_path)
 
         # 事后 4 角点车道边界压线审计（离线基于 static_data.roads，零运行时开销）
         border_audit_msg = ""
