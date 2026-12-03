@@ -66,10 +66,43 @@ def _extract_xy_path(static_data: Any, msg: Any) -> List[Tuple[float, float]]:
 
 
 def _extract_relevant_traffic_light(
-    msg: Any, ego_x: float, ego_y: float, ego_yaw_rad: float
+    msg: Any, ego_x: float, ego_y: float, ego_yaw_rad: float, sub_scene_name: str = "", roads: Any = ()
 ) -> tuple[Optional[TrafficLightState], Optional[float]]:
     """查找主车前方最近且对齐的红绿灯状态及大致停止线距离。"""
+    state_field = "straight_state"
+    if "左转" in sub_scene_name:
+        state_field = "left_state"
+    elif "右转" in sub_scene_name:
+        state_field = "right_state"
+
     groups = getattr(msg, "traffic_light_groups", None) or []
+    approach_distance = None
+    aligned_roads = set()
+    if state_field != "straight_state" and groups and roads:
+        heading_x, heading_y = math.cos(ego_yaw_rad), math.sin(ego_yaw_rad)
+        mapped_stop_lines = False
+        for road in roads:
+            begin, end = road.begin_pos, road.end_pos
+            dx, dy = end.x - begin.x, end.y - begin.y
+            if not (dx or dy) or dx * heading_x + dy * heading_y < 0.8 * math.hypot(dx, dy):
+                continue
+            aligned_roads.add(road.id)
+            if len(road.stop_line) < 2:
+                continue
+            a, b = road.stop_line[0], road.stop_line[-1]
+            midpoint = ((a.x + b.x) / 2, (a.y + b.y) / 2)
+            if distance_2d(end.x, end.y, *midpoint) >= distance_2d(begin.x, begin.y, *midpoint):
+                continue
+            mapped_stop_lines = True
+            x_a, y_a = world_to_vehicle_frame(ego_x, ego_y, ego_yaw_rad, a.x, a.y)
+            x_b, y_b = world_to_vehicle_frame(ego_x, ego_y, ego_yaw_rad, b.x, b.y)
+            if min(y_a, y_b) <= 0 <= max(y_a, y_b) and abs(y_b - y_a) > 1e-6:
+                forward = x_a + (x_b - x_a) * (-y_a) / (y_b - y_a)
+                if 0.0 <= forward <= 40.0 and (approach_distance is None or forward < approach_distance):
+                    approach_distance = forward
+        if mapped_stop_lines and approach_distance is None:
+            return None, None
+
     best_dist: Optional[float] = None
     best_state: Optional[TrafficLightState] = None
 
@@ -79,11 +112,16 @@ def _extract_relevant_traffic_light(
             if pos is None:
                 continue
             lx, ly = world_to_vehicle_frame(ego_x, ego_y, ego_yaw_rad, float(pos.x), float(pos.y))
-            if 0.0 <= lx <= 40.0 and abs(ly) <= 12.0:
+            max_forward = approach_distance + 55.0 if approach_distance is not None else 40.0
+            if approach_distance is not None and (tl.road_id not in aligned_roads or lx + 3.0 < approach_distance):
+                continue
+            if 0.0 <= lx <= max_forward and abs(ly) <= 12.0:
                 if best_dist is None or lx < best_dist:
                     best_dist = lx
-                    raw_st = enum_to_int(getattr(tl, "straight_state", 2), default=2)
+                    raw_st = enum_to_int(getattr(tl, state_field, getattr(tl, "straight_state", 2)), default=2)
                     best_state = TrafficLightState(raw_st) if raw_st in (1, 2, 3) else TrafficLightState.GREEN
+    if approach_distance is not None:
+        return best_state if best_state is not None else TrafficLightState.RED, approach_distance
     return best_state, best_dist
 
 
@@ -261,8 +299,10 @@ def run_once() -> None:
     spool_idle_s = 0.0
     cruise_thr = 0.0110
     smooth_brake = 0.0
+    stationary_hold = False
     active_limit_kmh = 60.0
     printed_scene_info = False
+    next_progress_report_s = 0.0
 
     try:
         for step_idx, (msg, _frames) in enumerate(api.main_loop()):
@@ -284,10 +324,12 @@ def run_once() -> None:
                 controller.reset(float(ego.speed))
                 cached_path = []
                 last_proj_idx = None
+                stationary_hold = False
                 active_limit_kmh = 60.0
 
             ego_x, ego_y = float(pose.pos_x), float(pose.pos_y)
             ego_yaw_rad = conv.ori_z_deg_to_math_yaw_rad(float(pose.ori_z))
+            pitch_deg = (float(pose.ori_y) + 180.0) % 360.0 - 180.0
             ego_speed = float(ego.speed)
             ego_len = float(ego.length) if float(ego.length) > 1.0 else 4.814
             ego_wid = float(ego.width) if float(ego.width) > 1.0 else 2.18
@@ -331,7 +373,9 @@ def run_once() -> None:
                 )
                 active_limit_kmh = new_limit_kmh
             posted_limit_kmh = active_limit_kmh
-            tl_state, tl_dist = _extract_relevant_traffic_light(msg, ego_x, ego_y, ego_yaw_rad)
+            tl_state, tl_dist = _extract_relevant_traffic_light(
+                msg, ego_x, ego_y, ego_yaw_rad, sub_name, static_data.roads
+            )
 
             end_pt = getattr(sc, "end_point", None)
             dist_to_end = distance_2d(ego_x, ego_y, float(end_pt.x), float(end_pt.y)) if end_pt is not None else None
@@ -343,6 +387,19 @@ def run_once() -> None:
                 printed_scene_info = True
                 max_k_path = max((abs(w.curvature) for w in cached_path), default=0.0)
                 obs_summary = [(o.type.name, round(o.pos_x, 1), round(o.pos_y, 1)) for o in obstacles[:6]]
+                if msg.traffic_light_groups or "超车" in sub_name:
+                    road_layout = [
+                        (
+                            road.id,
+                            (road.begin_pos.x, road.begin_pos.y, road.end_pos.x, road.end_pos.y),
+                            tuple(road.predecessor_ids),
+                            tuple(road.successor_ids),
+                            [(round(point.x, 2), round(point.y, 2)) for point in road.stop_line],
+                            [(lane.id, lane.left_lane_id, lane.left_border.type.name) for lane in road.lanes],
+                        )
+                        for road in static_data.roads
+                    ]
+                    print(f"[SDK道路拓扑] road, begin/end, prev, next, stop_line, lanes: {road_layout}", flush=True)
                 traj_n = len(getattr(msg, "trajectory", []) or [])
                 route_n = len(getattr(static_data, "route", []) or [])
                 t_pts = getattr(msg, "trajectory", []) or []
@@ -379,7 +436,7 @@ def run_once() -> None:
                 ego_speed_mps=ego_speed,
                 ego_length_m=ego_len,
                 ego_width_m=ego_wid,
-                pitch_deg=float(pose.ori_x),
+                pitch_deg=pitch_deg,
                 posted_speed_limit_kmh=posted_limit_kmh,
                 traffic_light_state=tl_state,
                 dist_front_to_stop_line_m=(tl_dist - 0.5 * ego_len) if tl_dist is not None else None,
@@ -442,7 +499,7 @@ def run_once() -> None:
                     target_speed_mps=target_v,
                     speed_limit_mps=decision.speed_limit_mps,
                     dt_s=dt,
-                    pitch_deg=float(pose.ori_x),
+                    pitch_deg=pitch_deg,
                     use_stanley=True,
                     force_hold_stop=decision.force_hold_stop,
                     hint_index=last_proj_idx,
@@ -458,6 +515,10 @@ def run_once() -> None:
 
                 cmd = VehicleControlCmd(throttle=0.0, brake=0.10, steering=0.0, gear=GearMode.DRIVE)
                 lat_err_val = 0.0
+
+            # 明显上坡时沿用纵向控制器已有的补偿输出和油门上限。
+            first_gear_throttle_cap = 0.0155
+            uphill_throttle = min(first_gear_throttle_cap, cmd.throttle) if pitch_deg > 3.0 else 0.0
 
             # 层 2 Unity 实测标定纵控执行器（覆盖：零冲击预测断油起步 + 平顺渐进巡航 + 精确闭环柔停 + 停稳锁P档）
             # 实测 Unity 制动增益：brake=0.035 -> -1.70 m/s², brake=0.075 -> -2.9 m/s² (增益约 46~48 m/s² per 1.0)
@@ -480,17 +541,20 @@ def run_once() -> None:
                 exact_d_rem <= 0.12
                 or (ego_speed > 0.15 and exact_d_rem <= (ego_speed * ego_speed) / (2.0 * 1.45) + 0.25)
             )
-            if decision.force_hold_stop or target_v < 0.08 or exact_stop_active:
+            should_stop = decision.force_hold_stop or target_v < 0.08 or exact_stop_active
+            if not should_stop:
+                stationary_hold = False
+            if should_stop:
                 spool_thr = 0.0080
                 spool_idle_s = 0.0
                 cruise_thr = 0.0110
                 cmd.throttle = 0.0
-                if abs(ego_speed) <= 0.06:
-                    # 已完全停稳后再挂 P 档驻车，彻底避免带速猛刹触发“加速度低于允许下限”
+                if stationary_hold or abs(ego_speed) <= 0.06:
+                    # 沿用已停稳才挂 P 的阈值。等待期间保持驻车指令，避免执行延迟和近零车速抖动反复切换制动。
+                    stationary_hold = True
                     smooth_brake = 0.35
-                    cmd.brake = 0.35
-                    should_park = decision.force_hold_stop or (exact_d_rem is not None and exact_d_rem <= 0.18)
-                    cmd.gear = GearMode.PARKING if should_park else GearMode.DRIVE
+                    cmd.brake = smooth_brake
+                    cmd.gear = GearMode.PARKING
                 else:
                     cmd.gear = GearMode.DRIVE
                     if exact_stop_active and exact_d_rem is not None:
@@ -511,7 +575,7 @@ def run_once() -> None:
                 cmd.gear = GearMode.DRIVE
                 if ego_speed < 2.15:
                     cruise_thr = 0.0110
-                    if ego_speed > 0.015 and a_30hz > 0.35:
+                    if (ego_speed > 0.015 or uphill_throttle > 0.0) and a_30hz > 0.35:
                         # 提前 3~5 帧捕获离合接合抬头信号 -> 立即断油 0.0 斩峰，压住脉冲 <= 3.4 m/s²
                         cmd.throttle = 0.0
                         spool_idle_s = 0.0
@@ -519,7 +583,7 @@ def run_once() -> None:
                         spool_idle_s += dt
                         if spool_idle_s > 0.40 and a_30hz <= 0.15:
                             spool_thr = min(0.0120, spool_thr + 0.0012 * dt)
-                        cmd.throttle = 0.0075 if step_idx < 10 else spool_thr
+                        cmd.throttle = max(0.0075 if step_idx < 10 else spool_thr, uphill_throttle)
                 else:
                     # v >= 2.15 m/s 离合已永久锁死：加速度闭环驱动平滑升档（解锁 18 -> 33 km/h 中速巡航，兼顾提速与 |a|<=4.2）
                     spool_thr = 0.0084
@@ -531,7 +595,7 @@ def run_once() -> None:
                         cruise_thr = max(0.0100, cruise_thr - 0.012 * dt)
                     elif a_30hz < a_ref - 0.20:
                         # 仅当目标车速 > 5.0 m/s 才缓慢上探二/三档油门，否则停留一档 0.015 最稳
-                        thr_cap = 0.24 if target_v > 5.0 else 0.0155
+                        thr_cap = 0.24 if target_v > 5.0 else first_gear_throttle_cap
                         ramp_rate = 0.040 if ego_speed > 4.6 else 0.0045
                         cruise_thr = min(thr_cap, cruise_thr + ramp_rate * dt)
                     cmd.throttle = cruise_thr
@@ -559,9 +623,19 @@ def run_once() -> None:
                     hold_u = min(0.18, max(0.0115, cruise_thr * 0.85))
                     cmd.throttle = hold_u if ego_speed < target_v else max(0.0085, hold_u * 0.65)
                 else:
-                    cmd.throttle = 0.0085 if (ego_speed < target_v and a_30hz <= 0.35) else 0.0
+                    cmd.throttle = max(0.0085, uphill_throttle) if (ego_speed < target_v and a_30hz <= 0.35) else 0.0
 
             api.set_vehicle_control(to_metacar_vehicle_control(cmd))
+
+            if now >= next_progress_report_s:
+                goal_distance = f"{dist_to_end:.2f}m" if dist_to_end is not None else "未知"
+                print(
+                    f"[运行监看] t={now:.1f}s 场景={sub_name} 状态={decision.state.value} "
+                    f"速度={ego_speed:.2f}m/s 目标速度={target_v:.2f}m/s 距终点={goal_distance} "
+                    f"指令档位={cmd.gear.name} 原因={decision.reason}",
+                    flush=True,
+                )
+                next_progress_report_s = now + 8.0
 
             rows.append(
                 {
@@ -573,6 +647,11 @@ def run_once() -> None:
                     "x": round(ego_x, 3),
                     "y": round(ego_y, 3),
                     "ori_z": round(float(pose.ori_z), 2),
+                    "ori_x": round(float(pose.ori_x), 2),
+                    "ori_y": round(float(pose.ori_y), 2),
+                    "z": round(float(pose.pos_z), 3),
+                    "goal_distance_m": round(dist_to_end, 3) if dist_to_end is not None else "",
+                    "goal_longitudinal_m": round(lx_to_end, 3) if lx_to_end is not None else "",
                     "speed_mps": round(ego_speed, 3),
                     "target_v": round(target_v, 3),
                     "a_lon": round(a_lon, 3),
@@ -586,6 +665,15 @@ def run_once() -> None:
                     "mv_brk": round(float(getattr(ego, "brake", 0.0)), 3),
                     "steering": round(cmd.steering, 3),
                     "gear": int(cmd.gear),
+                    "mv_gear": enum_to_int(getattr(ego, "gear", None), -1),
+                    "traffic_light_state": tl_state.name if tl_state is not None else "",
+                    "traffic_light_dist_m": round(tl_dist, 3) if tl_dist is not None else "",
+                    "traffic_lights_snapshot": tuple(
+                        (light.road_id, round(light.position.x, 2), round(light.position.y, 2),
+                         light.left_state.name, light.straight_state.name, light.right_state.name)
+                        for group in msg.traffic_light_groups
+                        for light in group.traffic_lights
+                    ) if step_idx % 30 == 0 else "",
                 }
             )
     finally:

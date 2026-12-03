@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts.run_urban_live import _extract_relevant_traffic_light
 from src.adapters.live_metacar_bridge import (
     build_vla_extension_output,
     extract_vla_buildings_lexicon,
@@ -14,8 +15,38 @@ from src.adapters.live_metacar_bridge import (
     to_metacar_vehicle_control,
 )
 from src.adapters.live_multiagent_bridge import LiveMultiAgentBridge
-from src.adapters.schemas import GearMode, ObstacleType, VehicleControlCmd
+from src.adapters.schemas import GearMode, ObstacleType, TrafficLightState, VehicleControlCmd
 from src.multimodal.instruction_slicer import split_traffic_instruction
+
+
+def test_turn_reads_the_light_for_its_approach_and_stops_at_its_own_line() -> None:
+    def road(road_id: str, begin_x: float, end_x: float, line_x: float) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=road_id,
+            begin_pos=SimpleNamespace(x=begin_x, y=0.0),
+            end_pos=SimpleNamespace(x=end_x, y=0.0),
+            stop_line=[SimpleNamespace(x=line_x, y=-4.0), SimpleNamespace(x=line_x, y=4.0)],
+        )
+
+    red, green = TrafficLightState.RED, TrafficLightState.GREEN
+    opposing_light = SimpleNamespace(
+        road_id="opposing", position=SimpleNamespace(x=12.0, y=-6.0),
+        straight_state=red, left_state=red, right_state=red,
+    )
+    approach_light = SimpleNamespace(
+        road_id="outgoing", position=SimpleNamespace(x=48.0, y=6.0),
+        straight_state=red, left_state=green, right_state=red,
+    )
+    group = SimpleNamespace(traffic_lights=[opposing_light, approach_light])
+    message = SimpleNamespace(traffic_light_groups=[group])
+    roads = [road("entry", -30.0, 10.0, 10.0), road("outgoing", 45.0, 80.0, 45.0), road("opposing", 35.0, 11.0, 11.0)]
+
+    assert _extract_relevant_traffic_light(message, 0, 0, 0, "无保护左转", roads) == (green, 10.0)
+    assert _extract_relevant_traffic_light(message, 0, 0, 0, "有行人右转", roads) == (red, 10.0)
+    assert _extract_relevant_traffic_light(message, 0, 0, 0, "十字路口通行", roads) == (red, 12.0)
+    assert _extract_relevant_traffic_light(message, 17, 0, 0, "无保护左转", roads) == (None, None)
+    group.traffic_lights = [opposing_light]
+    assert _extract_relevant_traffic_light(message, 0, 0, 0, "无保护左转", roads) == (red, 10.0)
 
 
 def test_real_metacar_vehicle_control_and_vla_extension_output() -> None:
