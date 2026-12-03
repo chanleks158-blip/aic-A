@@ -781,8 +781,12 @@ def run_once() -> None:
                         if shift_release_frames > 0:
                             cruise_thr = 0.012
                             shift_release_frames -= 1
-                        elif cruise_thr>=0.80 and 4.60<ego_speed<4.96:
-                            cruise_thr=0.82
+                        elif cruise_thr >= 0.80 and 4.60 < ego_speed < 4.96:
+                            # 仅在超车后回归本车道的剩余距离不足时使用升档脉冲。
+                            # 近期短脉冲的实测反馈显示 0.82 仍在一档平台。
+                            short_return = (lane_change is not None and lane_change.origin is not None
+                                            and dist_to_end is not None and dist_to_end < ego_speed * 12)
+                            cruise_thr = 0.87 if short_return else 0.82
                             shift_release_frames=5
                         elif a_30hz>1.0 and cruise_thr>0.65 and ego_speed>4.72:
                             cruise_thr=0.012
