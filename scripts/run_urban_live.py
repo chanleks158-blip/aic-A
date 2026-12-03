@@ -593,7 +593,10 @@ def run_once() -> None:
                 cached_path = segment.waypoints
                 end = cached_path[-1]
                 park_remaining = max(0.0, (end.x - track_x) * math.cos(end.yaw_rad) + (end.y - track_y) * math.sin(end.yaw_rad))
-                target_v = min(segment.target_speed_mps, math.sqrt(2.0 * max(0, park_remaining - 0.045)))
+                approach_speed = segment.target_speed_mps
+                if "斜坡" in sub_name and not parking_reverse:
+                    approach_speed = 4.55
+                target_v = min(approach_speed, math.sqrt(2.0 * max(0, park_remaining - 0.045)))
                 decision.force_hold_stop = park_remaining < 0.09
                 decision.reason = segment.name
                 if decision.force_hold_stop and abs(ego_speed) < 0.06 and parking_index + 1 < len(parking.segments):
@@ -788,6 +791,18 @@ def run_once() -> None:
 
             if parking_reverse and cmd.gear != GearMode.PARKING:
                 cmd.gear = GearMode.REVERSE
+                if pitch_deg > 3 and park_remaining is not None:
+                    # 斜坡倒入时重力沿倒车方向作用。以当前俯仰角补偿终点附近的下滑。
+                    requested = min(0.85, math.sqrt(1.5 * max(0,park_remaining-0.10)))
+                    gravity_brake = 9.81*math.sin(math.radians(pitch_deg))/46.0
+                    if ego_speed>requested+0.025 or should_stop:
+                        stop_brake = (ego_speed**2 / (2*max(0.12,park_remaining)))/46.0
+                        cmd.brake = min(0.095,gravity_brake+max(0.007,stop_brake,
+                                                                 0.06*(ego_speed-requested)))
+                        cmd.throttle = 0
+                    elif ego_speed>0.12 and ego_speed>requested-0.12:
+                        cmd.throttle = 0
+                        cmd.brake = gravity_brake * 0.9
             ego_speed = signed_speed
             api.set_vehicle_control(to_metacar_vehicle_control(cmd))
 
