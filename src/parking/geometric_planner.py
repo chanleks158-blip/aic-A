@@ -40,6 +40,7 @@ class ParkingSlotSpec:
     slot_width_m: float = 2.6
     pitch_deg: float = 0.0      # 24 斜坡泊车为 ±15.0°
     slot_on_right_side: bool = True  # 车位位于行驶车道右侧（True）或左侧（False）
+    reverse_straight_m: float = 2.0
 
 
 @dataclass
@@ -213,7 +214,7 @@ class GeometricParkingPlanner:
         turn_angle = max(math.radians(25.0), min(math.radians(110.0), delta_yaw))
         r = max(self.min_turn_radius_m, 4.8)
         side_sign = 1.0 if slot.slot_on_right_side else -1.0
-        straight_exit_x = 2.0
+        straight_exit_x = slot.reverse_straight_m
 
         arc_cx, arc_cy = straight_exit_x, side_sign * r
         if side_sign > 0:

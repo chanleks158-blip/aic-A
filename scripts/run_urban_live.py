@@ -219,6 +219,27 @@ def _check_metacar_ports_free(ports: Tuple[int, ...] = (5061, 5063)) -> List[int
     return busy
 
 
+def _swept_clearance(plan, neighbors, rear_offset):
+    """以双车的四组分离轴计算整条泊车轨迹的最小净距。"""
+    minimum = math.inf
+    for segment in plan.segments:
+        for point in segment.waypoints[::2]:
+            angle = point.yaw_rad + (math.pi if segment.reverse else 0)
+            ux, uy = math.cos(angle), math.sin(angle)
+            cx, cy = point.x + rear_offset*ux, point.y + rear_offset*uy
+            for nx, ny, vx, vy, length, width in neighbors:
+                dx, dy = cx - nx, cy - ny
+                axes = ((ux,uy),(-uy,ux),(vx,vy),(-vy,vx))
+                separation = max(
+                    abs(dx*ax+dy*ay) - (
+                        2.407*abs(ux*ax+uy*ay) + 1.09*abs(ux*ay-uy*ax)
+                        + length/2*abs(vx*ax+vy*ay) + width/2*abs(vx*ay-vy*ax)
+                    ) for ax,ay in axes
+                )
+                minimum = min(minimum, separation)
+    return minimum
+
+
 def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase):
     """按 SDK 位姿对齐已有几何规划器的后轴轨迹，选择与来车方向相接的库位朝向。"""
     slots = [item for item in objects if enum_to_int(item.type) == int(ObstacleType.PARKING_SLOT)]
@@ -247,8 +268,9 @@ def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase):
             # 路径切线沿实际运动方向，换倒档时车头方向应连续。
             heading_error = 1 - math.cos(reverse.waypoints[0].yaw_rad + math.pi - yaw)
             approach_error = 1 - math.cos(approach.waypoints[-1].yaw_rad - yaw)
-            outside = ((ego_x - slot.pos_x) * math.cos(heading)
-                       + (ego_y - slot.pos_y) * math.sin(heading))
+            # 以车位到行车道中线的法向量判断库口朝向，来车纵向距离不参与。
+            lateral = -(ego_x-slot.pos_x)*math.sin(yaw) + (ego_y-slot.pos_y)*math.cos(yaw)
+            outside = lateral * math.sin(heading-yaw)
             # 非平行库位应使车头朝向过道，以倒车入位。
             facing = 0 if alignment > 0.92 or outside > 0 else 8
             # 对两段路径上的车心包络检查邻车中心，优先采用既有规划器的净距校验。
@@ -256,7 +278,25 @@ def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase):
                          enum_to_int(obj.type) in (int(ObstacleType.CAR), int(ObstacleType.TRUCK))]
             clearance = planner.check_plan_clearance(plan, neighbors, min_clearance_m=0.1)
             choices.append((4 * heading_error + 2 * approach_error + facing + (0 if clearance else 2), plan))
-    return min(choices, key=lambda item: item[0])[1]
+    selected = min(choices, key=lambda item: item[0])[1]
+    if kind == ParkingType.IRREGULAR:
+        from dataclasses import replace
+        neighbors = []
+        for obj in objects:
+            if enum_to_int(obj.type) in (int(ObstacleType.CAR),int(ObstacleType.TRUCK)):
+                axis = math.radians(-obj.ori_z)
+                neighbors.append((obj.pos_x,obj.pos_y,math.cos(axis),math.sin(axis),obj.length,obj.width))
+        options = []
+        for radius in (4.8, 5.8, 7.0):
+            for straight in (2.0, 3.0, 4.0, 5.0, 6.0, 7.0):
+                candidate = GeometricParkingPlanner(min_turn_radius_m=radius).plan(
+                    x, y, replace(selected.slot, reverse_straight_m=straight))
+                clearance = _swept_clearance(candidate, neighbors, rear_offset)
+                offset = abs(world_to_vehicle_frame(x,y,yaw,candidate.segments[0].waypoints[-1].x,
+                                                    candidate.segments[0].waypoints[-1].y)[1])
+                options.append((min(0.15,clearance), -offset, candidate))
+        selected = max(options,key=lambda option:(round(option[0],3),option[1]))[2]
+    return selected
 
 
 def run_once() -> None:
