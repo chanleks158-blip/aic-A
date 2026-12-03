@@ -1,6 +1,6 @@
 # PROJECT_STATUS.md — Team_A 跨会话实时状态与断点还原台账
 
-- **最后更新时间**：2026-12-04 00:12 (UTC+8)
+- **最后更新时间**：2026-12-04 00:15 (UTC+8)
 - **队伍标识**：`TEAM_ID = Team_A`（独立完整参赛队伍，物理隔离在 `E:\反重力\Team_A`）
 - **外部场景数据**：`E:\AIC2026_MetaCar_Data\scenes`（37 个必下场景纯净落盘 E 盘，NTFS 联接挂载）
 - **安全还原点（Git Tag）**：`checkpoint-12of12-fullscore`
@@ -11,20 +11,20 @@
 <!-- aic-gui-results-begin -->
 ## 接续训练平台实测
 
-- 已取得平台结算 **30 / 44** 项，其中 **22** 项在界面确认满分。
+- 已取得平台结算 **30 / 44** 项，其中 **23** 项在界面确认满分。
 - 以下分数取自客户端「测试结束」窗口，耗时取自运行器日志。结算截图与运行日志保存在本队本地，不随匿名包提交。
 
 | 题号 | 场景 | 实测分 | 耗时（秒） | 黑匣子 CSV | 结算截图 |
 | --- | --- | ---: | ---: | --- | --- |
 | 13 | 环岛驶入、驶出 | **110.00** | 112.94 | `experiments/runs/live_环岛驶入、驶出_20261203_220152.csv` | `logs/aic-gui-20261203/13-220152.result.png` |
-| 14 | 左侧车道超车 | **0.00** | 200.05 | `experiments/runs/live_左侧车道超车_20261203_225122.csv` | `logs/aic-gui-20261203/14-224750.result.png` |
+| 14 | 左侧车道超车 | **100.00** | 54.89 | `experiments/runs/live_左侧车道超车_20261204_001333.csv` | `logs/aic-gui-20261203/14-001225.result.png` |
 | 15 | 复杂路况超车 | **0.00** | 200.04 | `experiments/runs/live_复杂路况超车_20261203_221508.csv` | `logs/aic-gui-20261203/15-221136.result.png` |
 | 16 | 上下坡驻车 | **210.00** | 28.85 | `experiments/runs/live_上下坡驻车_20261203_225914.csv` | `logs/aic-gui-20261203/16-225834.result.png` |
 | 17 | 丁字路口通行 | **210.00** | 16.43 | `experiments/runs/live_丁字路口通行_20261203_221543.csv` | `logs/aic-gui-20261203/17-221513.result.png` |
 | 18 | 十字路口通行 | **210.00** | 30.48 | `experiments/runs/live_十字路口通行_20261203_224250.csv` | `logs/aic-gui-20261203/18-224208.result.png` |
 | 19 | 无保护左转 | **210.00** | 24.67 | `experiments/runs/live_无保护左转_20261203_224712.csv` | `logs/aic-gui-20261203/19-224637.result.png` |
 | 20 | 有行人右转 | **210.00** | 20.12 | `experiments/runs/live_有行人右转_20261203_224747.csv` | `logs/aic-gui-20261203/20-224716.result.png` |
-| 21 | 垂直车道泊车 | **0.00** | 200.05 | `experiments/runs/live_垂直车道泊车_20261203_222725.csv` | `logs/aic-gui-20261203/21-222353.result.png` |
+| 21 | 垂直车道泊车 | **210.00** | 53.67 | `experiments/runs/live_垂直车道泊车_20261204_001444.csv` | `logs/aic-gui-20261203/21-001336.result.png` |
 | 22 | 平行车道泊车 | **210.00** | 47.96 | `experiments/runs/live_平行车道泊车_20261204_001221.csv` | `logs/aic-gui-20261203/22-001121.result.png` |
 | 23 | 异形车道泊车 | **0.00** | 200.04 | `experiments/runs/live_异形车道泊车_20261203_223438.csv` | `logs/aic-gui-20261203/23-223106.result.png` |
 | 24 | 斜坡泊车 | **0.00** | 200.01 | `experiments/runs/live_斜坡泊车_20261203_224625.csv` | `logs/aic-gui-20261203/24-224253.result.png` |
