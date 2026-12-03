@@ -159,6 +159,27 @@ def visible_open_cabin(image, box):
     return False
 
 
+def visible_sedan(image, box, paint):
+    """核验连续的有色车身和较暗的挡风玻璃，保留证据不足的未知类别。"""
+    import cv2
+    x0,y0,x1,y1=map(int,box)
+    span=x1-x0
+    if span<10 or paint not in ("红色","蓝色"):
+        return False
+    cx=(x0+x1)//2
+    h,w=image.shape[:2]
+    upper=image[y1:min(h,int(y1+0.65*span)),max(0,cx-span):min(w,cx+span)]
+    body=image[min(h,int(y1+0.7*span)):min(h,int(y1+1.45*span)),
+               max(0,cx-int(1.5*span)):min(w,cx+int(1.5*span))]
+    if upper.size<50 or body.size<50:
+        return False
+    glass=cv2.cvtColor(upper,cv2.COLOR_BGR2HSV)
+    lower=cv2.cvtColor(body,cv2.COLOR_BGR2HSV)
+    hue,sat,val=cv2.split(lower)
+    painted=((hue<12)|(hue>145)) if paint=="红色" else ((hue>92)&(hue<131))
+    return np.mean(glass[:,:,2]<145)>0.30 and np.mean(painted&(sat>100)&(val>45))>0.23
+
+
 def ground_hatching(image, box):
     """从车身两侧及下方读取禁停区黄线，排除车顶标牌和天空。"""
     import cv2
@@ -250,9 +271,12 @@ class LiveStickerObservations:
                 approximation=estimate_car_ground(image,box,cam,cx,cy,camera_yaw)
                 if approximation is not None:
                     track.ground_points.append(approximation)
-                track.colors.append(read_sticker_features(image,box))
+                paint=read_sticker_features(image,box)
+                track.colors.append(paint)
                 if visible_open_cabin(image,box):
                     track.categories.append("三轮车")
+                elif visible_sedan(image,box,paint):
+                    track.categories.append("轿车")
                 hatch=ground_hatching(image,box)
                 if hatch is not None:
                     track.hatched_ground.append(hatch)

@@ -102,6 +102,7 @@ class FunctionalZoneRule:
     polarity: RulePolarity
     feature_type: RuleFeatureType
     target_values: frozenset[str]
+    required_categories: frozenset[str] = frozenset()
 
 
 _COLOR_KEYWORDS = ("蓝色", "红色", "绿色", "黄色", "白色", "黑色", "橙色", "紫色")
@@ -127,6 +128,7 @@ def parse_functional_zone_rule(rule_id: str, rule_text: str) -> FunctionalZoneRu
             polarity=polarity,
             feature_type=RuleFeatureType.COLOR_STICKER,
             target_values=frozenset(matched_colors),
+            required_categories=frozenset(matched_cats),
         )
     if matched_cats:
         return FunctionalZoneRule(
@@ -147,6 +149,13 @@ def is_vehicle_violating_zone_rule(vehicle: ObservedParkedVehicle, rule: Functio
         actual = vehicle.vehicle_category.strip()
 
     matched = actual in rule.target_values
+    if rule.required_categories:
+        category=vehicle.vehicle_category.strip()
+        equivalent={"小汽车":"轿车","小轿车":"轿车","货车":"卡车","大巴":"公交车"}
+        allowed={equivalent.get(value,value) for value in rule.required_categories}
+        if category=="未知" and matched:
+            return False
+        matched=matched and equivalent.get(category,category) in allowed
     if rule.polarity == RulePolarity.ALLOW_ONLY:
         # 仅允许目标类别停放 -> 不匹配即违规（注意未知特征时不盲目误报，留待近距离复检）
         if actual == "未知":
