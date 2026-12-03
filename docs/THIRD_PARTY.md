@@ -26,10 +26,30 @@
 
 ---
 
-## 三、 候选开源视觉/OCR 模型（待学生选型并核验官方评测镜像白名单后启用）
+## 三、训练环境文字识别依赖
 
-> **注意**：当前 `models/` 目录为空，尚未引入任何外部模型权重。若多模态任务引入开源轻量 OCR（例如 `RapidOCR / PP-OCRv4 ONNX`），须在下方完整登记模型名称、权重文件大小、SHA-256 哈希、Apache-2.0 许可证文件位置及离线推理耗时实测值。
+本队训练环境安装 RapidOCR 1.4.4（Apache-2.0）与 ONNX Runtime 1.23.2（MIT）。使用 RapidOCR 发行包附带的原始模型，未微调。正式评测镜像兼容性与许可材料由队员提交前核对。以下大小及 SHA-256 来自本机安装包。
 
-| 模型名称 | 权重文件名与 SHA-256 | 开源许可证 | 是否微调/训练数据来源 | 状态 |
-| :--- | :--- | :--- | :--- | :--- |
-| 暂无（待选型核验） | — | — | — | 未引入 |
+| 文件 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| ch_PP-OCRv4_det_infer.onnx | 4745517 | d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9 |
+| ch_PP-OCRv4_rec_infer.onnx | 10857958 | 48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b |
+| ch_ppocr_mobile_v2.0_cls_infer.onnx | 585532 | e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c |
+
+本次新增依赖的软件包许可见本队虚拟环境对应 dist-info/METADATA 以及随包 LICENSE/COPYING 文件。
+
+- onnxruntime 1.23.2，MIT License。
+- Pillow 12.3.0，MIT-CMU。
+- Shapely 2.1.2，BSD 3-Clause。
+- coloredlogs 15.0.1，MIT。
+- flatbuffers 25.12.19，Apache 2.0。
+- humanfriendly 10.0，MIT。
+- mpmath 1.3.0，BSD。
+- protobuf 7.36.2，3-Clause BSD License。
+- pyclipper 1.4.0，MIT。
+- pyreadline3 3.5.6，BSD。
+- six 1.17.0，MIT。
+- sympy 1.14.0，BSD。
+- tqdm 4.70.1，MPL-2.0 AND MIT。
+
+本机使用 CPU 双线程识别一张 960×540 的结算截图用时 1.253 秒，读出“测试结束”和“总分：0.00”。该耗时仅供训练环境排程。

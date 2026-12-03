@@ -45,13 +45,29 @@ class RapidOCRLazyAdapter(BaseOCREngine):
     """RapidOCR (ONNXRuntime) 惰性适配器：仅在显式实例化时导入，避免未装包时阻断测试。"""
 
     def __init__(self) -> None:
+        import os
+        if os.name == "nt":
+            import ctypes
+            from pathlib import Path
+            system_dlls = Path(os.environ["WINDIR"]) / "System32"
+            self._runtime_dlls = [ctypes.WinDLL(str(system_dlls / name)) for name in (
+                "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_atomic_wait.dll"
+            )]
         try:
             from rapidocr_onnxruntime import RapidOCR  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
                 "尚未安装 rapidocr_onnxruntime；请先确认官方评测镜像许可后再在本队 .venv 中安装。"
             ) from exc
-        self._engine = RapidOCR()
+        self._engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+
+    def recognize_line(self, crop: Any) -> List[OCRDetection]:
+        """已定位的单行标牌直接识字，避免在紧裁区域二次漏检。"""
+        results, _ = self._engine(crop, use_det=False, use_cls=False, use_rec=True)
+        height, width = crop.shape[:2]
+        return [OCRDetection(text.strip(), float(score), (0, 0, width, height))
+                for text, score in (results or [])]
+
 
     def recognize(self, image: Any) -> List[OCRDetection]:
         raw_result, _ = self._engine(image)

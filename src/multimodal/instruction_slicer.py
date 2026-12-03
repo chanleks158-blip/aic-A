@@ -23,7 +23,7 @@ from evaluation.score_calculator import normalized_levenshtein_similarity
 
 # 匹配前置时间约束（保留原文“在/限时”及空格）
 _TIME_PREFIX_RE = re.compile(
-    r"^(?P<time>(?:请在\s*|要求在\s*|限时\s*|在\s*)?\d+(?:\.\d+)?\s*(?:秒钟|秒|分钟|分)(?:以内|之内|内)?)\s*"
+    r"^(?P<time>(?:(?:最迟|最晚|请|要求|务必|必须)\s*在\s*|限时\s*|在\s*)?\d+(?:\.\d+)?\s*(?:秒钟|秒|分钟|分)(?:(?:时间限制|时间|时限|限制)?(?:以内|之内|内))?)\s*"
 )
 
 # 匹配前导动词（按长词优先排列）
