@@ -146,6 +146,7 @@ class StanleyController:
         path: Sequence[Waypoint2D],
         dt_s: float = 0.05,
         hint_index: Optional[int] = None,
+        lateral_limits: Optional[tuple[float, float]] = None,
     ) -> tuple[float, FrenetProjection]:
         # 计算前轴投影点（实测带 3 帧转向延迟下 0.55*L + 纯前轴 Stanley 无曲率重复前馈）
         fx = ego_x + 0.55 * self.params.wheelbase_m * math.cos(ego_yaw_rad)
@@ -161,6 +162,8 @@ class StanleyController:
         anti_offtrack_lat_m = max(-0.35, min(0.35, -3.5 * wide_kappa)) if abs(wide_kappa) > 0.025 else 0.0
 
         # lateral_error_m > 0 表示车在路径左侧，需要向右修正（数学左正右负 -> 负修正项）
+        if lateral_limits is not None:
+            anti_offtrack_lat_m=max(lateral_limits[0],min(lateral_limits[1],anti_offtrack_lat_m))
         effective_lat_err = proj.lateral_error_m - anti_offtrack_lat_m
         cross_track_term = math.atan2(
             -self.params.stanley_k * effective_lat_err,
@@ -336,10 +339,12 @@ class UnifiedVehicleController:
         use_stanley: bool = False,
         force_hold_stop: bool = False,
         hint_index: Optional[int] = None,
+        lateral_limits: Optional[tuple[float, float]] = None,
     ) -> tuple[VehicleControlCmd, FrenetProjection]:
         if use_stanley and not reverse:
             steer_cmd, proj = self.stanley.compute_steering_cmd(
-                ego_x, ego_y, ego_yaw_rad, speed_mps, path, dt_s=dt_s, hint_index=hint_index
+                ego_x, ego_y, ego_yaw_rad, speed_mps, path, dt_s=dt_s, hint_index=hint_index,
+                lateral_limits=lateral_limits,
             )
         else:
             steer_cmd, proj = self.pp.compute_steering_cmd(

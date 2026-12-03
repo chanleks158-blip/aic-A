@@ -75,7 +75,7 @@ class LiveLaneChange:
                 positions.append(fwd)
         return positions
 
-    def update(self, x, y, yaw, objects, key, request_left, end_xy):
+    def update(self, x, y, yaw, objects, key, request_left, end_xy, ego_speed=0.0):
         if key is None or end_xy is None:
             return None
         _,_,yaw = self.lane_pose(key,x,y,yaw)
@@ -104,20 +104,33 @@ class LiveLaneChange:
         width = (self.lanes[key].width + lane.width) / 2
         shift = width if request_left else -width
         traffic = self.traffic(objects, x, y, yaw, shift)
-        if any((-3.0 if returning else -9.0) < pos < (7 if returning else 17) for pos in traffic):
+        goal_fwd, goal_lat = world_to_vehicle_frame(x, y, yaw, *end_xy)
+        rolling_return = returning and ego_speed > 4.0 and 7.0 < goal_fwd < 24.0
+        if rolling_return:
+            # 五次曲线的前段仍在本车道。用两车的公开速度检查车身开始重叠至完全并线的间距。
+            duration = min(1.8, max(0.85, (goal_fwd-0.5)/ego_speed))
+            for obj in objects:
+                forward, side = world_to_vehicle_frame(x, y, yaw, obj.pos_x, obj.pos_y)
+                if abs(side - shift) >= 2.0:
+                    continue
+                relative_speed = obj.vel_x*math.cos(yaw) + obj.vel_y*math.sin(yaw) - ego_speed
+                enter_gap = forward + relative_speed*duration*0.40
+                exit_gap = forward + relative_speed*duration
+                if not (max(enter_gap, exit_gap)<-5.1 or min(enter_gap,exit_gap)>8.0):
+                    return None
+        elif any((-3.0 if returning else -9.0) < pos < (7 if returning else 17) for pos in traffic):
             return None
         ahead = [pos for pos in self.traffic(objects, x, y, yaw, 0) if pos > 0]
         # 同类车辆在这个 SDK 中可能共享 id。右侧车道的实际纵横向间距直接来自本帧。
-        if returning and target==self.origin and self.original_blocker:
+        if returning and not rolling_return and target==self.origin and self.original_blocker:
             obstacle_ahead=world_to_vehicle_frame(x,y,yaw,*self.original_blocker)[0]
             if obstacle_ahead> -1.0:
                 return None
-        if returning and any(-3.6 < pos < 32.0 for pos in traffic):
+        if returning and not rolling_return and any(-3.6 < pos < 32.0 for pos in traffic):
             return None
         if returning and ahead and min(ahead) < 23:
             return None
         # 目标是原车道或其延伸线时，才允许向右回归。
-        goal_fwd, goal_lat = world_to_vehicle_frame(x, y, yaw, *end_xy)
         if returning and (goal_lat > -width * 0.45 or goal_fwd < 4):
             return None
         if returning:

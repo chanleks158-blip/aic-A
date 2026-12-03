@@ -278,7 +278,7 @@ class UrbanScenarioFSM:
                 )
 
             # 14/15 题：仅允许从左侧高速车道超车，严禁右侧低速道超车
-            if inp.allow_left_overtake and lead_dist < max(32.0, 5.0 * inp.ego_speed_mps) and (lead_v or 0.0) < cruise_mps * 0.75:
+            if inp.allow_left_overtake and lead_dist < max(39.0, 5.0 * inp.ego_speed_mps) and (lead_v or 0.0) < cruise_mps * 0.75:
                 if self._is_left_lane_safe_for_overtake(inp):
                     return BehaviorDecision(
                         state=BehaviorState.LEFT_OVERTAKE,
@@ -348,6 +348,7 @@ class ContinuousSceneRecoveryGuard:
         element_time_limit_s: float,
         dt_s: float,
         remaining_elements_count: int,
+        is_movement_stalled: bool = False,
     ) -> str:
         """返回 'NONE' | 'RETRY' | 'SKIP'。"""
         if abs(speed_mps) < 0.08 and not is_intentional_wait:
@@ -356,7 +357,7 @@ class ContinuousSceneRecoveryGuard:
             self._stall_elapsed_s = 0.0
 
         near_timeout = element_used_time_s >= max(10.0, element_time_limit_s - 6.0)
-        is_deadlocked = self._stall_elapsed_s >= self.stall_timeout_s or near_timeout
+        is_deadlocked = self._stall_elapsed_s >= self.stall_timeout_s or near_timeout or is_movement_stalled
         if not is_deadlocked:
             return "NONE"
 

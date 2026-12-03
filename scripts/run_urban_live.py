@@ -48,6 +48,7 @@ from src.driving.geometry import (
 )
 from src.parking.geometric_planner import GeometricParkingPlanner, ParkingSlotSpec, ParkingType
 from src.planning.live_lane_change import LiveLaneChange
+from src.driving.lane_clearance import LaneClearance
 from src.planning.scenario_fsm import (
     BehaviorState,
     ContinuousSceneRecoveryGuard,
@@ -64,7 +65,7 @@ def _platform_timeout_reset(previous_used, used, time_limit, element_age, jumped
     return near_deadline and (jumped or used < previous_used - 3)
 
 
-def _extract_xy_path(static_data: Any, msg: Any) -> List[Tuple[float, float]]:
+def _extract_xy_path(static_data: Any, msg: Any, current_pose=None) -> List[Tuple[float, float]]:
     # 优先使用全路段 1m 密集平滑的 static_data.route（具备完整前后文，无动态 trajectory 短截断与稀疏 6m 折线跳变）
     route = getattr(static_data, "route", None) or []
     traj = getattr(msg, "trajectory", None) or []
@@ -74,12 +75,30 @@ def _extract_xy_path(static_data: Any, msg: Any) -> List[Tuple[float, float]]:
             # 局部轨迹提供当前行驶方向，避免整个连续布局在同一路口多次交叉时接到另一段。
             local=[(p.x,p.y) for p in traj[:18]]
             near=[i for i,point in enumerate(points) if math.dist(point,local[0])<3]
-            if near:
+            local_is_current = current_pose is None or math.dist(current_pose[:2], local[0]) < 16.0
+            if near and local_is_current:
                 def mismatch(index):
                     return sum(math.dist(points[min(len(points)-1,index+k)],local[k])
                                for k in range(0,len(local),3))
                 first=min(near,key=mismatch)
                 return points[max(0,first-10):]
+            if current_pose is not None:
+                # SDK 在重开后的第一帧可能同时给出新车位姿和前一段的局部轨迹。
+                # 用实测位置和行驶方向在全局路线重新定位，避免追踪很远的旧路点。
+                x,y,yaw=current_pose
+                distances=[math.hypot(px-x,py-y) for px,py in points]
+                nearest_distance=min(distances)
+                candidates=[i for i,d in enumerate(distances[:-1]) if d<=nearest_distance+1.0]
+                if candidates and nearest_distance<10.0:
+                    def alignment(i):
+                        px,py=points[i]
+                        qx,qy=points[min(i+3,len(points)-1)]
+                        heading=math.atan2(qy-py,qx-px)
+                        return distances[i]+3.0*(1-math.cos(heading-yaw))
+                    first=min(candidates,key=alignment)
+                    return points[max(0,first-10):]
+                if not local_is_current:
+                    return []
         return points
     if len(traj) >= 2:
         return [(float(p.x), float(p.y)) for p in traj]
@@ -403,7 +422,11 @@ def run_once() -> None:
     element_started_at = 0.0
     previous_used = None
     recovery_wait_until = 0.0
+    skip_requested_at = 0.0
+    progress_anchor = None
+    progress_anchor_time = 0.0
     is_continuous = len(getattr(static_data, "sub_scenes", []) or []) > 1
+    clearance=LaneClearance(static_data.roads) if is_continuous else None
     rows: List[dict[str, Any]] = []
     run_dir = PROJECT_ROOT / "experiments" / "runs"
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -429,12 +452,16 @@ def run_once() -> None:
     cruise_thr = 0.0110
     shift_release_frames = 0
     turn_stall_s = 0.0
+    low_speed_throttle = 0.0
+    filtered_drive_accel = 0.0
+    element_has_rolled = False
     hill_throttle = 0.0
     smooth_brake = 0.0
     stationary_hold = False
     active_limit_kmh = 60.0
     printed_scene_info = False
     next_progress_report_s = 0.0
+    waiting_for_merge = None
 
     try:
         for step_idx, (msg, _frames) in enumerate(api.main_loop()):
@@ -463,14 +490,19 @@ def run_once() -> None:
                   and _platform_timeout_reset(previous_used, used, time_limit, now-element_started_at, jumped)):
                 api.skip_level()
                 skip_pending = element
+                skip_requested_at = now
                 print(f"[自动恢复] {sub_name} 超时回到起点，调用一次官方 skip_level() "
                       f"已用={previous_used:.1f}s 时限={time_limit:.1f}s", flush=True)
+            if skip_pending == element and now-skip_requested_at > 10.0:
+                print(f"[训练中止] {sub_name} 发出跳关后十秒仍未切换或结算，留存现场", flush=True)
+                break
             previous_used = used
             if element != last_element or reset_after_recovery or (is_continuous and jumped):
                 if last_element is not None and element != last_element:
                     print(f"[场景元素切换] {last_sub_scene} -> {sub_name}", flush=True)
                 last_sub_scene = sub_name
                 last_element = element
+                progress_anchor = None
                 parking = None
                 parking_index = 0
                 prev_yaw_rad = None
@@ -482,6 +514,9 @@ def run_once() -> None:
                 stationary_hold = False
                 active_limit_kmh = 60.0
                 turn_stall_s = 0.0
+                low_speed_throttle = 0.0
+                filtered_drive_accel = 0.0
+                element_has_rolled = False
                 hill_throttle = 0.0
                 shift_release_frames = 0
                 if reset_after_recovery:
@@ -501,6 +536,7 @@ def run_once() -> None:
             ego_yaw_rad = conv.ori_z_deg_to_math_yaw_rad(float(pose.ori_z))
             pitch_deg = (float(pose.ori_y) + 180.0) % 360.0 - 180.0
             ego_speed = float(ego.speed)
+            element_has_rolled = element_has_rolled or abs(ego_speed) > 2.15
             ego_len = float(ego.length) if float(ego.length) > 1.0 else 4.814
             ego_wid = float(ego.width) if float(ego.width) > 1.0 else 2.18
 
@@ -525,8 +561,13 @@ def run_once() -> None:
                 max_a_total = max(max_a_total, a_tot)
 
             # 更新轨迹（静态全局 route 只需首帧构建一次 Catmull-Rom 三次样条，彻底消除周期刷新抖动）
+            if is_continuous and cached_path and last_proj_idx is not None and parking is None:
+                previous_point = cached_path[last_proj_idx]
+                if math.hypot(previous_point.x-ego_x, previous_point.y-ego_y) > 12.0:
+                    cached_path = []
+                    last_proj_idx = None
             if not cached_path:
-                raw_xy = _extract_xy_path(static_data, msg)
+                raw_xy = _extract_xy_path(static_data, msg, (ego_x,ego_y,ego_yaw_rad))
                 if len(raw_xy) >= 2:
                     cached_path = resample_polyline(raw_xy, step_m=0.5)
                     last_proj_idx = None
@@ -626,7 +667,7 @@ def run_once() -> None:
 
             if lane_change:
                 change_path = lane_change.update(ego_x, ego_y, ego_yaw_rad, obstacles, lane_key,
-                                                 decision.request_lane_shift_m > 0, end_xy)
+                                                 decision.request_lane_shift_m > 0, end_xy, ego_speed)
                 if change_path:
                     print(f"[车道切换] {lane_key} -> {lane_change.destination}", flush=True)
                     cached_path = change_path
@@ -644,9 +685,25 @@ def run_once() -> None:
             # 常规稳健提速上限：直道/缓弯 10.0 m/s (36 km/h)，兼顾不超时与极低加速度
             target_v = min(target_v, 10.0, decision.speed_limit_mps)
 
+            if lane_change and lane_change.origin is not None and not lane_change.merging and end_xy:
+                remaining,cross_track=world_to_vehicle_frame(ego_x,ego_y,rule_yaw,*end_xy)
+                if abs(cross_track)>2.0 and remaining<3.0:
+                    target_v=0.0
+                    decision.force_hold_stop=True
+                    decision.reason="终点前仍未具备安全并线间距，停车等待"
+                    if not is_continuous and abs(ego_speed)<0.12:
+                        if waiting_for_merge is None:
+                            waiting_for_merge=now
+                        elif now-waiting_for_merge>10:
+                            print("[训练中止] 已在目标邻道停车，十秒内无安全回归线路，留存轨迹",flush=True)
+                            break
+                else:
+                    waiting_for_merge=None
             parking_active = "泊车" in sub_name
-            if parking_active and parking is None:
-                parking = _parking_plan(raw_obs_list, end_xy, ego_x, ego_y, ego_yaw_rad, pitch_deg, lat_params.wheelbase_m)
+            close_to_slot=dist_to_end is not None and dist_to_end<=37
+            if parking_active and parking is None and (not is_continuous or close_to_slot):
+                parking = _parking_plan(raw_obs_list, end_xy, ego_x, ego_y, ego_yaw_rad, pitch_deg,
+                                        lat_params.wheelbase_m, sub_name if is_continuous else "")
                 if parking:
                     print(f"[泊车路径] 类型={parking.slot.slot_type.value} 朝向={math.degrees(parking.slot.slot_yaw_rad):.1f} 准备点={parking.segments[0].waypoints[-1]} 目标后轴={parking.segments[-1].waypoints[-1]}", flush=True)
             parking_reverse = False
@@ -681,7 +738,15 @@ def run_once() -> None:
                     BehaviorState.PEDESTRIAN_YIELD,
                     BehaviorState.GAP_YIELD_WAIT,
                     BehaviorState.EMERGENCY_STOP_5M,
+                    BehaviorState.FOLLOW_5M,
                 )
+                position = (ego_x, ego_y)
+                clear_road = (decision.state == BehaviorState.CRUISE and decision.lead_distance_m is None
+                              and not parking_active and target_v > 3.0 and not decision.force_hold_stop)
+                if not clear_road or progress_anchor is None or math.dist(position, progress_anchor) >= 3.0:
+                    progress_anchor = position
+                    progress_anchor_time = now
+                is_movement_stalled = clear_road and now-progress_anchor_time >= 18.0
                 rec_act = recovery.update(
                     element_id=repr(element),
                     speed_mps=ego_speed,
@@ -690,8 +755,9 @@ def run_once() -> None:
                     element_time_limit_s=float(getattr(sc, "time_limit", 100.0)),
                     dt_s=dt,
                     remaining_elements_count=1,
+                    is_movement_stalled=is_movement_stalled,
                 )
-                if rec_act=="RETRY" and abs(ego_speed)<0.15 and target_v>0.5:
+                if rec_act=="RETRY" and (abs(ego_speed)<0.15 or is_movement_stalled) and target_v>0.5:
                     location=(ego_x,ego_y)
                     if element in failed_at and math.dist(failed_at[element],location)<2.0:
                         print(f"[相同停滞位置] {sub_name} 已重试且仍在原处，记录本段并继续",flush=True)
@@ -707,10 +773,15 @@ def run_once() -> None:
                     print(f"[自动恢复] 重开次数耗尽，触发官方 skip_level(): {sub_name}", flush=True)
                     api.skip_level()
                     skip_pending = element
+                    skip_requested_at = now
                     reset_after_recovery = True
 
             if cached_path:
                 # 统一采用“前轴 Stanley + 窗口平滑曲率前馈”：直道 5mm 对中，弯道配合 Catmull-Rom 样条彻底零压线！
+                lateral_limits=None
+                if clearance and not parking and last_proj_idx is not None and ("转弯" in sub_name or "超车" in sub_name):
+                    look=min(len(cached_path)-1,last_proj_idx+max(1,round(abs(ego_speed)*0.4)))
+                    lateral_limits=clearance.limits(cached_path[look],ego_wid/2)
                 cmd, proj = controller.step(
                     ego_x=track_x,
                     ego_y=track_y,
@@ -723,6 +794,7 @@ def run_once() -> None:
                     pitch_deg=pitch_deg,
                     reverse=parking_reverse,
                     use_stanley=not bool(parking),
+                    lateral_limits=lateral_limits,
                     force_hold_stop=decision.force_hold_stop,
                     hint_index=last_proj_idx,
                 )
@@ -747,6 +819,8 @@ def run_once() -> None:
                 from src.adapters.schemas import VehicleControlCmd
 
                 cmd = VehicleControlCmd(throttle=0.0, brake=0.10, steering=0.0, gear=GearMode.DRIVE)
+                decision.force_hold_stop = True
+                target_v = 0.0
                 lat_err_val = 0.0
 
             # 明显上坡时沿用纵向控制器已有的补偿输出和油门上限。
@@ -855,7 +929,9 @@ def run_once() -> None:
                             # 近期短脉冲的实测反馈显示 0.82 仍在一档平台。
                             short_return = (lane_change is not None and lane_change.origin is not None
                                             and dist_to_end is not None and dist_to_end < ego_speed * 12)
-                            cruise_thr = 0.87 if short_return else 0.82
+                            open_segment = (is_continuous and target_v >= 6.5 and abs(cmd.steering)<0.18
+                                            and decision.lead_distance_m is None and not decision.force_hold_stop)
+                            cruise_thr = 0.87 if short_return or open_segment else 0.82
                             shift_release_frames=5
                         elif a_30hz>1.0 and cruise_thr>0.65 and ego_speed>4.72:
                             cruise_thr=0.012
@@ -871,6 +947,9 @@ def run_once() -> None:
                 v_err = ego_speed - target_v
                 brk_cap = 0.18 if decision.state == BehaviorState.PEDESTRIAN_YIELD else 0.088
                 des_brk = min(brk_cap, max(0.022, 0.026 + 0.042 * v_err))
+                if is_continuous and now-element_started_at<1.0 and decision.state==BehaviorState.CRUISE:
+                    # SDK 重新摆车时速度直接变为初始速度。普通巡航渐进制动以免叠加初始化的减速瞬变。
+                    des_brk=min(des_brk,0.025+0.025*max(0.0,now-element_started_at))
                 if a_30hz < -3.3 and decision.state != BehaviorState.PEDESTRIAN_YIELD:
                     smooth_brake = 0.022
                 else:
@@ -898,13 +977,29 @@ def run_once() -> None:
                     cmd.brake=0.0
             else:
                 hill_throttle=0.0
-            if (is_continuous and not parking_active and cmd.gear==GearMode.DRIVE
-                    and target_v>1 and abs(ego_speed)<0.18 and abs(cmd.steering)>0.40 and cmd.brake==0):
+            low_speed_approach=(parking is not None and not parking_reverse and park_remaining is not None
+                                and park_remaining>1.2 and not should_stop)
+            unblocked_cruise=(parking is None and decision.state==BehaviorState.CRUISE
+                              and not should_stop and decision.lead_distance_m is None)
+            # 连续路段的自动变速箱减速后可能仍处在高档。黑匣子中低油门
+            # 在 0.4～2m/s 仍持续失速，因此补油要保持至速度恢复。
+            launch_delay = 0.9 if element_has_rolled else 6.0
+            if (is_continuous and cmd.gear==GearMode.DRIVE and target_v>1.0
+                    and abs(ego_speed)<4.65 and (low_speed_approach or unblocked_cruise) and cmd.brake==0):
                 turn_stall_s += dt
-                if turn_stall_s>1.5 and a_30hz<0.25:
-                    cmd.throttle=max(cmd.throttle,min(0.041,0.012+(turn_stall_s-1.5)*0.006))
+                filtered_drive_accel += min(1.0,dt/0.28)*(a_30hz-filtered_drive_accel)
+                if turn_stall_s>launch_delay:
+                    desired_accel = min(1.05,max(-0.5,(target_v-ego_speed)*0.7))
+                    correction = max(-3.0,min(1.1,desired_accel-filtered_drive_accel))
+                    low_speed_throttle = max(0.0,min(0.24,low_speed_throttle+0.055*correction*dt))
+                    if a_30hz<1.8 and filtered_drive_accel<1.45:
+                        cmd.throttle=max(cmd.throttle,low_speed_throttle)
+                    else:
+                        low_speed_throttle *= 0.85
             else:
                 turn_stall_s=0.0
+                low_speed_throttle=0.0
+                filtered_drive_accel=0.0
 
             if parking_reverse and cmd.gear != GearMode.PARKING:
                 cmd.gear = GearMode.REVERSE
@@ -928,7 +1023,8 @@ def run_once() -> None:
                 print(
                     f"[运行监看] t={now:.1f}s 场景={sub_name} 状态={decision.state.value} "
                     f"速度={ego_speed:.2f}m/s 目标速度={target_v:.2f}m/s 距终点={goal_distance} "
-                    f"指令档位={cmd.gear.name} 原因={decision.reason}",
+                    f"指令档位={cmd.gear.name} 油门={cmd.throttle:.3f} 制动={cmd.brake:.3f} "
+                    f"纵向加速度={a_30hz:.2f}m/s² 横向偏差={lat_err_val:.2f}m 原因={decision.reason}",
                     flush=True,
                 )
                 if lane_change:
