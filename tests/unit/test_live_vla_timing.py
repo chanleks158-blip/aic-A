@@ -190,3 +190,34 @@ def test_function_zone_canopy_suffix_requires_a_visually_confirmed_format():
     tracker.tracks["S-49"].confidences = [0.92]
     tracker.tracks["S-66"].confidences = [0.89]
     assert tracker.reports()[1] == {"R17": []}
+
+
+def test_inspection_points_sweeps_wide_and_narrow_gap_restricted_zones():
+    import math
+    from scripts.run_vla_live import inspection_points
+
+    normal = NS(id="16606", type=RegionType.NORMAL_PARKING,
+                pos_x=26.2, pos_y=0.0, ori_z=0.0, length=30.0, width=6.0)
+    # 1) 原版 30x30 (gap=3.9m)：保持 9 点内部巡检，第一条走廊 y=4.95 不变
+    restricted_v1 = NS(id="16846", type=RegionType.RESTRICTED_PARKING,
+                       pos_x=26.2, pos_y=21.9, ori_z=0.0, length=30.0, width=30.0)
+    pts_v1 = inspection_points([normal, restricted_v1], (-0.15, 0.0))
+    assert len(pts_v1) == 9
+    assert abs(pts_v1[0][1] - 4.95) < 1e-6
+
+    # 2) 泛化版 40x40 (gap=3.1m)：首段走间隙通道 middle + 3 条内部东西向横穿走廊（正对车门/顶牌）+ 外侧掉头
+    restricted_v2 = NS(id="16846", type=RegionType.RESTRICTED_PARKING,
+                       pos_x=26.2, pos_y=26.1, ori_z=0.0, length=40.0, width=40.0)
+    pts_v2 = inspection_points([normal, restricted_v2], (-0.15, 0.0))
+    ys_v2 = sorted({round(p[1], 2) for p in pts_v2})
+    assert len(ys_v2) == 4
+    assert ys_v2[0] >= 4.50
+    assert len([y for y in ys_v2 if 6.1 < y < 46.1]) == 3
+    assert any(p[0] > 48.0 for p in pts_v2) and any(p[0] < 4.0 for p in pts_v2)
+
+    # 3) 极端泛化：零间隙/大旋转禁停区兜底仍必须进入禁停区内部扫描
+    restricted_rot = NS(id="rot", type=RegionType.RESTRICTED_PARKING,
+                        pos_x=26.2, pos_y=23.5, ori_z=45.0, length=36.0, width=36.0)
+    pts_rot = inspection_points([normal, restricted_rot], (0.0, 0.0))
+    interior_rot = [p for p in pts_rot if math.hypot(p[0] - 26.2, p[1] - 23.5) < 17.0]
+    assert len(interior_rot) >= 4

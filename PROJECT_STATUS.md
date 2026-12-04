@@ -1,6 +1,6 @@
 # PROJECT_STATUS.md — Team_A 跨会话实时状态与断点还原台账
 
-- **最后更新时间**：2026-12-04 21:10 (UTC+8)
+- **最后更新时间**：2026-12-05 04:05 (UTC+8)
 - **队伍标识**：`TEAM_ID = Team_A`（独立完整参赛队伍，物理隔离在 `E:\反重力\Team_A`）
 - **外部场景数据**：`E:\AIC2026_MetaCar_Data\scenes`（37 个必下场景纯净落盘 E 盘，NTFS 联接挂载）
 - **安全还原点（Git Tag）**：`checkpoint-35of36-deliverable`（35/36 开放赛题全过可交付基线；历史基线 `checkpoint-c05-2076`、`checkpoint-12of12-fullscore`）
@@ -40,10 +40,33 @@
 | C-04 | 连续场景4 | **1587.95** | 767.09 | `experiments/runs/live_平行车道泊车_20261204_104402.csv` | `logs/aic-gui-20261203/C-04-103058.result.png` |
 | C-05 | 连续场景5 | **2076.20** | 1054.27 | `experiments/runs/live_垂直车道泊车_20261204_160041.csv` | 平台实测确认（排行榜第 15 名；旧图 `logs/aic-gui-20261203/C-05-131326.result.png` 为 1660.00） |
 | M-01 | 文本导航与规范停车任务 | **1000.00** | 34.06 | `experiments/runs/live_vla_20261204_024202.csv` | `logs/aic-gui-20261203/M-01-024148.result.png` |
+| M-01-III | 文本导航与规范停车任务（三） | **1000.00** | 42.86 | `experiments/runs/live_vla_20261205_015839.csv` | `logs/aic-gui-20261203/M-01-III-015818.result.png` |
+| M-01-R2 | 文本导航与规范停车任务 | **1000.00** | 49.11 | `experiments/runs/live_vla_20261205_033708.csv` | `logs/aic-gui-20261203/M-01-R2-033655.result.png` |
 | M-02 | 停车区违规检测任务 | **1000.00** | 142.31 | `experiments/runs/live_vla_20261204_181130.csv` | `logs/aic-gui-20261203/M-02-181117.result.png` |
-| M-03 | 功能区合规检测任务 | **1000.00** | 213.36 | `experiments/runs/live_vla_20261204_195706.csv` | `logs/aic-gui-20261203/M-03-195654.result.png` |
+| M-02-II | 停车区违规检测任务（二） | **1000.00** | 190.23 | `experiments/runs/live_vla_20261205_012339.csv` | `logs/aic-gui-20261203/M-02-II-012326.result.png` |
+| M-02-III | 停车区违规检测03 | **137.28** | 170.76 | `experiments/runs/live_vla_20261205_014825.csv` | `logs/aic-gui-20261203/M-02-III-014810.result.png` |
+| M-02-R2 | 停车区违规检测任务 | **666.67** | 141.70 | `experiments/runs/live_vla_20261205_034429.csv` | `logs/aic-gui-20261203/M-02-R2-034416.result.png` |
+| M-03 | 功能区合规检测任务 | **1000.00** | 227.09 | `experiments/runs/live_vla_20261205_032852.csv` | `logs/aic-gui-20261203/M-03-032838.result.png` |
+| M-03-II | 功能区合规检测任务（二） | **333.33** | 182.49 | `experiments/runs/live_vla_20261205_014046.csv` | `logs/aic-gui-20261203/M-03-II-014032.result.png` |
+| M-03-III | 功能区合规检测03 | **0.00** | 115.86 | `experiments/runs/live_vla_20261205_021125.csv` | `logs/aic-gui-20261203/M-03-III-021112.result.png` |
 | PORT | 港口迷雾 | **90.00** | 338.91 | — | `logs/aic-gui-20261203/PORT-035635.result.png` |
 <!-- aic-gui-results-end -->
+
+## 新下载场景泛化验收（2026-12-05）
+
+以下成绩均来自本队元动力客户端「测试结束」截图，未把离线推算写入成绩。
+
+| 场景 | 客户端结果 | 证据 | 结论 |
+| --- | ---: | --- | --- |
+| 停车区违规检测任务（二） | **1000.00** | `logs/aic-gui-20261203/M-02-II-012326.result.png` | 宽幅禁停区泛化通过，保留为新增场景满分证据 |
+| 功能区合规检测任务（二） | **333.33** | `logs/aic-gui-20261203/M-03-II-014032.result.png` | 漏报红色轿车，待专门泛化 |
+| 停车区违规检测03 | **137.28** | `logs/aic-gui-20261203/M-02-III-014810.result.png` | 发生碰撞和低加速度，待独立路线修复 |
+| 功能区合规检测03 | **0.00** | `logs/aic-gui-20261203/M-03-III-021112.result.png` | 车群夹路导致碰撞，待独立避障路线修复 |
+| 文本导航与规范停车任务（三） | **1000.00** | `logs/aic-gui-20261203/M-01-III-015818.result.png` | 泛化通过 |
+| 文本导航与规范停车04 | 无正式结算 | `logs/aic-gui-20261203/M-01-IV-020243.repeated-timeout.png` | 到达车位后平台自动重开，保留为未结算证据 |
+| 连续场景1（二）至连续场景4（二） | 当前尝试未结算 | `logs/aic-gui-20261203/C-01-II-manual.stdout.log` 等 | 均只收到初始帧，已停止，避免死循环 |
+
+此前已保存的全新连续泛化实测为连续场景3（二）`1042.01 / 1080` 和连续场景5 v10 `2066.13 / 2140`，对应行车 CSV 保存在 `experiments/runs/`。
 
 ## 一、 真实训练平台已验证成绩（12 / 12 全部 110 满分，合计 `1,320 / 1,320`）
 
