@@ -123,7 +123,7 @@ class GeometricParkingPlanner:
         # 在车位局部系中：+lx 朝向车位外通道（倒车入库后车头朝通道），库口约在 lx = +3.2m
         # 若车位在行车道右侧，行车方向沿车位局部 +ly（或 -ly）
         side_sign = 1.0 if slot.slot_on_right_side else -1.0
-        straight_exit_x = 2.2  # 直线段从 lx = 2.2m 倒至 lx = 0.0m
+        straight_exit_x = max(2.2, slot.reverse_straight_m)
 
         # 倒车圆弧圆心位于 (straight_exit_x, side_sign * r)
         # 准备点（行车道中线）位于 (straight_exit_x + r, side_sign * r)

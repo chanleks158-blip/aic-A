@@ -49,6 +49,7 @@ class PortRoadNetwork:
     def __init__(self, nodes: Sequence[PortNode], edges: Sequence[PortEdge]) -> None:
         self.nodes: Dict[str, PortNode] = {n.node_id: n for n in nodes}
         self.edges: Dict[str, PortEdge] = {e.edge_id: e for e in edges}
+        self.vehicle_widths: Dict[LogisticsVehicleRole, float] = {}
         self.closed_edge_ids: Set[str] = {e.edge_id for e in edges if e.is_closed_east_zone}
 
     def mark_edge_closed(self, edge_id: str) -> None:
@@ -103,6 +104,8 @@ class PortRoadNetwork:
                 break
 
             for nxt, edge in adj[cur]:
+                if edge.min_clear_width_m < self.vehicle_widths.get(role, 0.0):
+                    continue
                 # 零分防线 1：严禁穿越封闭道路（无论何种情况运输车绝不走封闭边）
                 if (forbid_closed_zone or role == LogisticsVehicleRole.TRUCK) and edge.is_closed_east_zone:
                     continue
@@ -114,8 +117,10 @@ class PortRoadNetwork:
                 guard_v_mps = max(2.0, (edge.speed_limit_kmh - 1.5) / 3.6)
                 narrow_penalty_s = 3.0 if (role == LogisticsVehicleRole.TRUCK and edge.min_clear_width_m < 3.6) else 0.0
                 # 车辆扫掠外廓逼近固定障碍时优先选择有余量的相邻道路。
-                minimum_width = 3.1 if role == LogisticsVehicleRole.TRUCK else 2.45
-                clearance_cost = max(0.0, minimum_width-edge.min_clear_width_m)*edge.length_m*1.8
+                # 车辆进入弯折窄口时前后角扫过的范围大于静态车宽。
+                # 同样可达时偏好较宽通道；必要时仍可从正式窄口低速通过。
+                preferred_width = 5.1 if role == LogisticsVehicleRole.TRUCK else 4.5
+                clearance_cost = max(0.0, preferred_width-edge.min_clear_width_m)*edge.length_m*1.0
                 step_time_s = edge.length_m / guard_v_mps + narrow_penalty_s + clearance_cost
 
                 cand = cost_s + step_time_s

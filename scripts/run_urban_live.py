@@ -48,6 +48,7 @@ from src.driving.geometry import (
 )
 from src.parking.geometric_planner import GeometricParkingPlanner, ParkingSlotSpec, ParkingType
 from src.planning.live_lane_change import LiveLaneChange
+from src.planning.road_graph import generate_smooth_lane_change
 from src.driving.lane_clearance import LaneClearance
 from src.planning.scenario_fsm import (
     BehaviorState,
@@ -106,7 +107,8 @@ def _extract_xy_path(static_data: Any, msg: Any, current_pose=None) -> List[Tupl
 
 
 def _extract_relevant_traffic_light(
-    msg: Any, ego_x: float, ego_y: float, ego_yaw_rad: float, sub_scene_name: str = "", roads: Any = ()
+    msg: Any, ego_x: float, ego_y: float, ego_yaw_rad: float, sub_scene_name: str = "", roads: Any = (),
+    continuous: bool = False,
 ) -> tuple[Optional[TrafficLightState], Optional[float]]:
     """查找主车前方最近且对齐的红绿灯状态及大致停止线距离。"""
     state_field = "straight_state"
@@ -118,7 +120,7 @@ def _extract_relevant_traffic_light(
     groups = getattr(msg, "traffic_light_groups", None) or []
     approach_distance = None
     aligned_roads = set()
-    if state_field != "straight_state" and groups and roads:
+    if (state_field != "straight_state" or continuous) and groups and roads:
         heading_x, heading_y = math.cos(ego_yaw_rad), math.sin(ego_yaw_rad)
         mapped_stop_lines = False
         for road in roads:
@@ -161,37 +163,144 @@ def _extract_relevant_traffic_light(
                     raw_st = enum_to_int(getattr(tl, state_field, getattr(tl, "straight_state", 2)), default=2)
                     best_state = TrafficLightState(raw_st) if raw_st in (1, 2, 3) else TrafficLightState.GREEN
     if approach_distance is not None:
+        if continuous and state_field == "straight_state" and best_state is None:
+            return None, None
         return best_state if best_state is not None else TrafficLightState.RED, approach_distance
     return best_state, best_dist
 
 
+def _intersection_exit_forward(ego_x, ego_y, yaw, stop_line_dist, light_groups):
+    """根据远端同向信号灯位置估算路口出口纵向距离（兼容红/黄/绿灯态以便提前择道）。"""
+    green_exits = []
+    any_exits = []
+    for group in light_groups or ():
+        for light in group.traffic_lights:
+            st = enum_to_int(getattr(light, "straight_state", 0), default=0)
+            if st not in (1, 2, 3):
+                continue
+            forward, side = world_to_vehicle_frame(ego_x, ego_y, yaw, light.position.x, light.position.y)
+            if 8.0 <= forward - stop_line_dist <= 55.0 and abs(side) <= 12.0:
+                any_exits.append(forward)
+                if st == int(TrafficLightState.GREEN):
+                    green_exits.append(forward)
+    if green_exits:
+        return min(green_exits)
+    return min(any_exits, default=stop_line_dist + 14.0)
+
+
 def _compute_intersection_exit_clearance(
-    obstacles: List[Any], ego_x: float, ego_y: float, ego_yaw_rad: float
-) -> Optional[float]:
-    """估算路口出口车道前方静止/慢速障碍车留出的可用容纳长度（用于 25 绿灯禁行防阻塞）。"""
-    min_blocked_x: Optional[float] = None
+    obstacles: List[Any], ego_x: float, ego_y: float, ego_yaw_rad: float, *,
+    stop_line_dist: Optional[float] = None, light_groups: Any = (),
+) -> float:
+    """以当前入口停止线和对应的远端信号灯估计路口出口，检查能否容纳整辆主车。"""
+    legacy = stop_line_dist is None
+    stop_line_dist = 8.0 if legacy else stop_line_dist
+    exit_forward = 14.0 if legacy else _intersection_exit_forward(
+        ego_x, ego_y, ego_yaw_rad, stop_line_dist, light_groups
+    )
+    clear = 30.0
     for obs in obstacles:
-        if obs.type not in (ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS, ObstacleType.STATIC):
+        if enum_to_int(obs.type) not in (ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS, ObstacleType.STATIC):
             continue
-        lx, ly = world_to_vehicle_frame(ego_x, ego_y, ego_yaw_rad, obs.pos_x, obs.pos_y)
-        speed = math.hypot(obs.vel_x, obs.vel_y)
-        if 8.0 <= lx <= 35.0 and abs(ly) <= 2.2 and speed < 0.8:
-            if min_blocked_x is None or lx < min_blocked_x:
-                min_blocked_x = lx
-    if min_blocked_x is None:
-        return 30.0
-    # 假设路口宽约 14m，计算出口剩余可用空间
-    return max(0.0, min_blocked_x - 14.0)
+        forward, side = world_to_vehicle_frame(ego_x, ego_y, ego_yaw_rad, obs.pos_x, obs.pos_y)
+        width = max(1.0, float(getattr(obs, "width", 0.0) or 2.0))
+        length = max(1.0, float(getattr(obs, "length", 0.0) or 4.8))
+        limit = 35.0 if legacy else exit_forward + 18.0
+        lateral_limit = 2.2 if legacy else width / 2 + 1.2
+        if (stop_line_dist <= forward <= limit and abs(side) <= lateral_limit
+                and math.hypot(obs.vel_x, obs.vel_y) < 0.8):
+            rear = forward if legacy else forward - length / 2
+            clear = min(clear, max(0.0, rear - exit_forward))
+    return clear
+
+
+def _clear_intersection_exit_path(
+    roads, reference, obstacles, pose, body, stop_line, light_groups, *, allow_near_stop: bool = False
+):
+    """只有相邻虚线车道从入口到出口均可通行时，才在停止线前换道避开出口阻塞车队。"""
+    min_stop = 2.0 if allow_near_stop else 10.0
+    if not min_stop <= stop_line <= 45.0 or not reference:
+        return None
+    x, y, yaw = pose
+    planner = LiveLaneChange(roads)
+    key = planner.nearest(x, y, yaw)
+    if key is None:
+        return None
+    planner.body_size = body
+    _, _, road_yaw = planner.lane_pose(key, x, y, yaw)
+    if abs(math.remainder(yaw - road_yaw, 2 * math.pi)) > 0.18:
+        return None
+    exit_distance = _intersection_exit_forward(x, y, road_yaw, stop_line, light_groups)
+    direction = math.cos(road_yaw), math.sin(road_yaw)
+    left = -direction[1], direction[0]
+    # 估算本车道远端静止阻塞车队尾部，避免过早回归撞上队尾车辆
+    queue_end_fwd = exit_distance + 18.0
+    for obs in obstacles:
+        if enum_to_int(obs.type) not in (ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS, ObstacleType.STATIC):
+            continue
+        if math.hypot(obs.vel_x, obs.vel_y) >= 0.8:
+            continue
+        fwd, side = world_to_vehicle_frame(x, y, road_yaw, obs.pos_x, obs.pos_y)
+        obs_w = max(1.0, float(getattr(obs, "width", 0.0) or 2.0))
+        obs_l = max(1.0, float(getattr(obs, "length", 0.0) or 4.8))
+        if exit_distance - 5.0 <= fwd <= exit_distance + 70.0 and abs(side) <= obs_w / 2 + 1.2:
+            queue_end_fwd = max(queue_end_fwd, fwd + obs_l / 2)
+    for take_left in (True, False):
+        target = planner.adjacent(key, take_left)
+        if target is None:
+            continue
+        lane_x, lane_y, _ = planner.lane_pose(target, x, y, road_yaw)
+        shift = (lane_x - x) * left[0] + (lane_y - y) * left[1]
+        if not 2.0 < abs(shift) < 4.8:
+            continue
+        # 到达远侧交叉口后检查同向车道仍连续，才允许沿相邻车道通行。
+        far_x = x + direction[0] * (exit_distance + 7.0) + left[0] * shift
+        far_y = y + direction[1] * (exit_distance + 7.0) + left[1] * shift
+        far_key = planner.nearest(far_x, far_y, road_yaw)
+        if far_key is None:
+            continue
+        px, py, far_yaw = planner.lane_pose(far_key, far_x, far_y, road_yaw)
+        if math.dist((px, py), (far_x, far_y)) > 0.85 or abs(math.remainder(far_yaw - road_yaw, 2 * math.pi)) > 0.2:
+            continue
+        lane_clear = _compute_intersection_exit_clearance(
+            obstacles, x + shift * left[0], y + shift * left[1], road_yaw,
+            stop_line_dist=stop_line, light_groups=light_groups,
+        )
+        if lane_clear < body[0] + 1.0:
+            continue
+        merge_out = min(21.0, max(9.5, stop_line - 5.0)) if stop_line >= 14.5 else 10.0
+        for clear_past in (
+            max(exit_distance + 24.0, queue_end_fwd + 8.0),
+            max(exit_distance + 36.0, queue_end_fwd + 14.0),
+            exit_distance + 50.0,
+        ):
+            tail_straight = clear_past - merge_out
+            if tail_straight < 4.0:
+                continue
+            bypass = generate_smooth_lane_change(x, y, road_yaw, shift, merge_out, tail_straight_m=tail_straight)
+            tail = bypass[-1]
+            merge_back = generate_smooth_lane_change(tail.x, tail.y, road_yaw, -shift, 20.0, tail_straight_m=1.0)
+            planned = bypass + merge_back[1:]
+            if not planner.path_is_clear(planned, obstacles):
+                continue
+            end = planned[-1]
+            index = min(range(len(reference)), key=lambda i: math.hypot(reference[i].x - end.x, reference[i].y - end.y))
+            if math.hypot(reference[index].x - end.x, reference[index].y - end.y) > 2.5:
+                continue
+            following = reference[index + 2:]
+            points = [(wp.x, wp.y) for wp in planned] + [(wp.x, wp.y) for wp in following]
+            return resample_polyline(points), (x, y, road_yaw, shift)
+    return None
 
 
 def _compute_lookahead_curve_speed(
-    path: List[Waypoint2D], nearest_idx: int, lookahead_m: float = 28.0, max_lat_a: float = 1.8, decel_a: float = 1.05
+    path: List[Waypoint2D], nearest_idx: int, lookahead_m: float = 28.0, max_lat_a: float = 1.8, decel_a: float = 1.05, cruise_cap: float = 10.0
 ) -> float:
     """扫描前方 lookahead_m 路径曲率，提前平滑降速，确保急弯(如 R=3m 直角弯)向心加速度 <= 2.2 m/s²。"""
     if not path:
-        return 10.0
+        return cruise_cap
     s0 = path[nearest_idx].s_m
-    v_cap = 10.0
+    v_cap = cruise_cap
     for idx in range(nearest_idx, len(path)):
         ds = path[idx].s_m - s0
         if ds > lookahead_m:
@@ -278,7 +387,114 @@ def _swept_clearance(plan, neighbors, rear_offset):
     return minimum
 
 
-def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase, scene_name=""):
+def _vertical_aisle(roads, slot, slot_yaw, travel_yaw):
+    """从库位附近同向车道定位通道一侧，避免以起始横向误差判断库口。"""
+    possible = []
+    for road in roads:
+        for lane in road.lanes:
+            for a, b in zip(lane.path_points, lane.path_points[1:]):
+                dx, dy = b.x - a.x, b.y - a.y
+                length = math.hypot(dx, dy)
+                if length < 0.05 or (dx * math.cos(travel_yaw) + dy * math.sin(travel_yaw)) < 0.94 * length:
+                    continue
+                t = max(0.0, min(1.0, ((slot.pos_x - a.x) * dx + (slot.pos_y - a.y) * dy) / length ** 2))
+                outward, offset = world_to_vehicle_frame(slot.pos_x, slot.pos_y, slot_yaw, a.x + t * dx, a.y + t * dy)
+                if slot.length / 2 - 0.2 <= abs(outward) <= 12.0 and abs(offset) < 3.5:
+                    possible.append((abs(outward) + abs(offset) * 2.0, outward))
+    if not possible:
+        return None
+    return min(possible)[1]
+
+
+def _vertical_slot_margin(plan, slot, rear_offset):
+    """检查倒车扫过库口后的车身与两侧标线之间的最小几何余量。"""
+    segment = plan.segments[1]
+    heading = plan.slot.slot_yaw_rad
+    mouth = slot.length / 2
+    margin = math.inf
+    for wp in segment.waypoints:
+        body_yaw = wp.yaw_rad + math.pi
+        bx = wp.x + rear_offset * math.cos(body_yaw)
+        by = wp.y + rear_offset * math.sin(body_yaw)
+        corners = vehicle_obb_corners(bx, by, body_yaw, 4.814, 2.18)
+        local = [world_to_vehicle_frame(slot.pos_x, slot.pos_y, heading, *point) for point in corners]
+        for (ax, ay), (dx, dy) in zip(local, local[1:] + local[:1]):
+            if ax <= mouth:
+                margin = min(margin, slot.width / 2 - abs(ay))
+            if (ax - mouth) * (dx - mouth) < 0:
+                lateral = ay + (dy - ay) * (mouth - ax) / (dx - ax)
+                margin = min(margin, slot.width / 2 - abs(lateral))
+    return margin
+
+
+def _vertical_middle_line_margin(plan, roads, rear_offset):
+    """检查垂直泊车前移+倒车整车外廓与附近道路双黄线(MIDDLE_LINE)的最小净距，防止摆尾压双黄线。"""
+    mid_segments = []
+    slot_cx, slot_cy = plan.slot.center_x, plan.slot.center_y
+    for road in roads or ():
+        for lane in getattr(road, "lanes", ()) or ():
+            for border in (getattr(lane, "left_border", None), getattr(lane, "right_border", None)):
+                btype = getattr(getattr(border, "type", None), "name", "")
+                if btype != "MIDDLE_LINE":
+                    continue
+                pts = getattr(border, "path_points", None) or ()
+                for a, b in zip(pts, pts[1:]):
+                    if min(math.hypot(a.x - slot_cx, a.y - slot_cy), math.hypot(b.x - slot_cx, b.y - slot_cy)) <= 30.0:
+                        mid_segments.append((a.x, a.y, b.x, b.y))
+    if not mid_segments:
+        return math.inf
+    # 用最靠近车位的双黄线参考段方向确定合法车道一侧（车位所在侧为正）
+    ax0, ay0, bx0, by0 = min(
+        mid_segments,
+        key=lambda s: math.hypot((s[0] + s[2]) * 0.5 - slot_cx, (s[1] + s[3]) * 0.5 - slot_cy),
+    )
+    ref_dx, ref_dy = bx0 - ax0, by0 - ay0
+    ref_len = max(1e-6, math.hypot(ref_dx, ref_dy))
+    nx, ny = -ref_dy / ref_len, ref_dx / ref_len
+    slot_side = 1.0 if (slot_cx - ax0) * nx + (slot_cy - ay0) * ny >= 0.0 else -1.0
+    nx, ny = nx * slot_side, ny * slot_side
+
+    min_margin = math.inf
+    for seg in plan.segments:
+        for wp in seg.waypoints[::2]:
+            body_yaw = wp.yaw_rad + math.pi if seg.reverse else wp.yaw_rad
+            bx = wp.x + rear_offset * math.cos(body_yaw)
+            by = wp.y + rear_offset * math.sin(body_yaw)
+            for cx, cy in vehicle_obb_corners(bx, by, body_yaw, 4.814, 2.18):
+                for sx0, sy0, sx1, sy1 in mid_segments:
+                    dx, dy = sx1 - sx0, sy1 - sy0
+                    l2 = dx * dx + dy * dy
+                    if l2 < 1e-6:
+                        continue
+                    t = ((cx - sx0) * dx + (cy - sy0) * dy) / l2
+                    if t < -0.1 or t > 1.1:
+                        continue
+                    t = max(0.0, min(1.0, t))
+                    px, py = sx0 + t * dx, sy0 + t * dy
+                    signed = (cx - px) * nx + (cy - py) * ny
+                    if signed < min_margin:
+                        min_margin = signed
+    return min_margin
+
+
+def _is_on_vertical_aisle(objects, end_xy, ego_x, ego_y, yaw, roads):
+    """判断主车是否已驶入垂直车位所属的过道一侧（防止切出过渡弯中过早脱离官方路线压边线）。"""
+    slots = [item for item in objects if enum_to_int(item.type) == int(ObstacleType.PARKING_SLOT)]
+    if not slots or end_xy is None or not roads:
+        return True
+    slot = min(slots, key=lambda obj: math.hypot(obj.pos_x - end_xy[0], obj.pos_y - end_xy[1]))
+    slot_yaw = math.radians(-slot.ori_z)
+    along = slot_yaw + math.pi / 2
+    travel_yaw = along if math.cos(along - yaw) >= 0 else along + math.pi
+    aisle = _vertical_aisle(roads, slot, slot_yaw, travel_yaw)
+    if aisle is None:
+        return True
+    heading = slot_yaw if aisle > 0 else slot_yaw + math.pi
+    ego_outward, _ = world_to_vehicle_frame(slot.pos_x, slot.pos_y, heading, ego_x, ego_y)
+    return ego_outward >= 2.8
+
+
+def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase, scene_name="", *, roads=()):
     """按 SDK 位姿对齐已有几何规划器的后轴轨迹，选择与来车方向相接的库位朝向。"""
     slots = [item for item in objects if enum_to_int(item.type) == int(ObstacleType.PARKING_SLOT)]
     if not slots or end_xy is None:
@@ -294,12 +510,52 @@ def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase, scene_na
         kind = ParkingType.VERTICAL if alignment < 0.12 else ParkingType.IRREGULAR
     if "垂直" in scene_name:
         kind = ParkingType.VERTICAL
-        along = slot_yaw + math.pi/2
-        yaw = along if math.cos(along-yaw)>=0 else along+math.pi
+        along = slot_yaw + math.pi / 2
+        yaw = along if math.cos(along - yaw) >= 0 else along + math.pi
     elif "平行" in scene_name:
         kind = ParkingType.PARALLEL
-        yaw = slot_yaw if math.cos(slot_yaw-yaw)>=0 else slot_yaw+math.pi
+        yaw = slot_yaw if math.cos(slot_yaw - yaw) >= 0 else slot_yaw + math.pi
     planner = GeometricParkingPlanner()
+    if kind == ParkingType.VERTICAL and "垂直" in scene_name and roads:
+        from dataclasses import replace
+        aisle = _vertical_aisle(roads, slot, slot_yaw, yaw)
+        heading = slot_yaw if aisle is None or aisle > 0 else slot_yaw + math.pi
+        adjacent = []
+        for item in objects:
+            if enum_to_int(item.type) in (int(ObstacleType.CAR), int(ObstacleType.TRUCK), int(ObstacleType.BUS)):
+                if math.hypot(item.pos_x - slot.pos_x, item.pos_y - slot.pos_y) < 11.0:
+                    axis = -math.radians(item.ori_z)
+                    adjacent.append((item.pos_x, item.pos_y, math.cos(axis), math.sin(axis), item.length, item.width))
+        spec = ParkingSlotSpec(
+            kind, slot.pos_x - rear_offset * math.cos(heading), slot.pos_y - rear_offset * math.sin(heading),
+            heading, yaw, slot.length, slot.width, pitch, math.sin(yaw - heading) > 0,
+        )
+        options = []
+        for straight in (2.2, 2.8, 3.4, 4.0):
+            plan = planner.plan(x, y, replace(spec, reverse_straight_m=straight))
+            approach, reverse = plan.segments
+            end = approach.waypoints[-1]
+            nearby_outward, _ = world_to_vehicle_frame(slot.pos_x, slot.pos_y, heading, end.x, end.y)
+            heading_error = abs(math.remainder(reverse.waypoints[0].yaw_rad + math.pi - yaw, 2 * math.pi))
+            distance, offset = world_to_vehicle_frame(x, y, yaw, end.x, end.y)
+            if heading_error > 0.25 or distance < 2:
+                continue
+            if distance >= 13:
+                approach.waypoints = generate_smooth_lane_change(x, y, yaw, offset, distance - 5.0, tail_straight_m=5.0)
+            sweep_clearance = _swept_clearance(plan, adjacent, rear_offset)
+            line_margin = _vertical_slot_margin(plan, slot, rear_offset)
+            middle_margin = _vertical_middle_line_margin(plan, roads, rear_offset)
+            aisle_offset = abs(nearby_outward - abs(aisle)) if aisle is not None else 0.0
+            score = (
+                sweep_clearance >= 0.12,
+                middle_margin >= 0.10,
+                min(round(line_margin, 3), 0.07),
+                -aisle_offset,
+                -straight,
+            )
+            options.append((score, plan))
+        if options:
+            return max(options, key=lambda option: option[0])[1]
     choices = []
     for heading in (slot_yaw, slot_yaw + math.pi):
         for side in (True, False):
@@ -410,6 +666,12 @@ def run_once() -> None:
     recovery = ContinuousSceneRecoveryGuard(max_retries_per_element=2, stall_timeout_s=18.0)
 
     cached_path: List[Waypoint2D] = []
+    needs_road_pace = False
+    exit_bypass = None
+    next_exit_search = 0.0
+    green_blocked_wait_s = 0.0
+    pace_throttle = 0.014
+    pace_accel = 0.0
     last_proj_idx: Optional[int] = None
     last_sub_scene = ""
     parking = None
@@ -506,6 +768,12 @@ def run_once() -> None:
                 parking = None
                 parking_index = 0
                 prev_yaw_rad = None
+                needs_road_pace = False
+                exit_bypass = None
+                next_exit_search = now
+                green_blocked_wait_s = 0.0
+                pace_throttle = 0.014
+                pace_accel = 0.0
                 lane_change = LiveLaneChange(static_data.roads) if "超车" in sub_name else None
                 fsm.reset_for_new_element()
                 controller.reset(float(ego.speed))
@@ -570,6 +838,11 @@ def run_once() -> None:
                 raw_xy = _extract_xy_path(static_data, msg, (ego_x,ego_y,ego_yaw_rad))
                 if len(raw_xy) >= 2:
                     cached_path = resample_polyline(raw_xy, step_m=0.5)
+                    if is_continuous and end_pt is not None and time_limit>0:
+                        # 以本段官方终点沿路线的弧长估算需求。在回环和蛇形路上直线距离会严重偏小。
+                        endpoint=next((wp for wp in cached_path if math.hypot(wp.x-end_pt.x,wp.y-end_pt.y)<2),None)
+                        if endpoint is not None and endpoint.s_m/max(1,time_limit-used)>5.6:
+                            needs_road_pace=True
                     last_proj_idx = None
                     if is_continuous and math.hypot(raw_xy[0][0]-ego_x,raw_xy[0][1]-ego_y)<20:
                         last_proj_idx = 0
@@ -587,7 +860,7 @@ def run_once() -> None:
                 active_limit_kmh = new_limit_kmh
             posted_limit_kmh = active_limit_kmh
             tl_state, tl_dist = _extract_relevant_traffic_light(
-                msg, ego_x, ego_y, ego_yaw_rad, sub_name, static_data.roads
+                msg, ego_x, ego_y, ego_yaw_rad, sub_name, static_data.roads, continuous=is_continuous
             )
 
             dist_to_end = distance_2d(ego_x, ego_y, float(end_pt.x), float(end_pt.y)) if end_pt is not None else None
@@ -629,11 +902,51 @@ def run_once() -> None:
             is_emergency_stop = "紧急停止" in sub_name
             is_unprotected = any(k in sub_name for k in ("无保护左转", "丁字路口"))
             allow_left_overtake = "超车" in sub_name
-            exit_clear = (
-                _compute_intersection_exit_clearance(obstacles, ego_x, ego_y, ego_yaw_rad)
-                if "绿灯禁行" in sub_name
+            probe_exit_clear = (
+                _compute_intersection_exit_clearance(
+                    raw_obs_list, ego_x, ego_y, ego_yaw_rad,
+                    stop_line_dist=tl_dist if is_continuous else None,
+                    light_groups=msg.traffic_light_groups if is_continuous else (),
+                )
+                if "绿灯禁行" in sub_name and tl_dist is not None
                 else None
             )
+            if is_continuous and probe_exit_clear is not None:
+                if exit_bypass is None and probe_exit_clear < ego_len + 1.0 and now >= next_exit_search and not parking:
+                    next_exit_search = now + 1.0
+                    allow_near = (tl_state == TrafficLightState.GREEN and green_blocked_wait_s >= 2.0)
+                    alternative = _clear_intersection_exit_path(
+                        static_data.roads, cached_path, raw_obs_list,
+                        (ego_x, ego_y, ego_yaw_rad), (ego_len, ego_wid),
+                        tl_dist, msg.traffic_light_groups, allow_near_stop=allow_near,
+                    )
+                    if alternative:
+                        cached_path, exit_bypass = alternative
+                        last_proj_idx = 0
+                        print(f"[绿灯出口] 相邻同向虚线车道通过整车检查，提前变道绕避阻塞 (stop_line={tl_dist:.1f}m)", flush=True)
+                if exit_bypass is not None:
+                    ox, oy, heading, shift = exit_bypass
+                    fwd_prog, _ = world_to_vehicle_frame(ox, oy, heading, ego_x, ego_y)
+                    bx = ox + fwd_prog * math.cos(heading) - shift * math.sin(heading)
+                    by = oy + fwd_prog * math.sin(heading) + shift * math.cos(heading)
+                    probe_exit_clear = _compute_intersection_exit_clearance(
+                        raw_obs_list, bx, by, heading,
+                        stop_line_dist=tl_dist, light_groups=msg.traffic_light_groups,
+                    )
+            exit_clear = (
+                probe_exit_clear
+                if "绿灯禁行" in sub_name and tl_state == TrafficLightState.GREEN and tl_dist is not None
+                else None
+            )
+            if is_continuous and exit_clear is not None and exit_clear < 1.5 * ego_len and abs(ego_speed) < 0.15 and tl_dist is not None and tl_dist < 10.0:
+                green_blocked_wait_s += dt
+            elif exit_clear is None or exit_clear >= 1.5 * ego_len:
+                if tl_state == TrafficLightState.GREEN:
+                    green_blocked_wait_s = 0.0
+            # 极端兜底：若连续场景所有车道均永久阻塞且等待超一个完整信号周期(>55s)，则极低速蠕行破死锁(扣分<=7分)
+            green_deadlock_creep = is_continuous and green_blocked_wait_s >= 55.0 and exit_clear is not None
+            if green_deadlock_creep:
+                exit_clear = 30.0
 
             # 对定点驻车场景，使用带符号纵向距防止越过终点后继续往前开；提前 0.06m 瞄准落入 0.2m 免费区正中
             goal_stop_dist = dist_to_end
@@ -642,6 +955,12 @@ def run_once() -> None:
 
             lane_key = lane_change.nearest(ego_x, ego_y, ego_yaw_rad) if lane_change else None
             rule_x,rule_y,rule_yaw = lane_change.lane_pose(lane_key,ego_x,ego_y,ego_yaw_rad) if lane_change else (ego_x,ego_y,ego_yaw_rad)
+            junction_path=()
+            if is_unprotected and cached_path:
+                start=last_proj_idx
+                if start is None:
+                    start=min(range(len(cached_path)),key=lambda i:math.hypot(cached_path[i].x-ego_x,cached_path[i].y-ego_y))
+                junction_path=cached_path[start:start+105:2]
             rule_inp = UrbanRuleInput(
                 scenario_name=sub_name,
                 ego_x=rule_x,
@@ -658,6 +977,7 @@ def run_once() -> None:
                 need_exact_stop_5s=need_exact_stop_5s,
                 is_emergency_stop_task=is_emergency_stop,
                 is_unprotected_left_or_t_junction=is_unprotected,
+                junction_path=junction_path,
                 intersection_exit_clear_length_m=exit_clear,
                 allow_left_overtake=allow_left_overtake,
                 left_lane_exists_and_dash=bool(lane_change and lane_change.adjacent(lane_key, True)),
@@ -666,10 +986,11 @@ def run_once() -> None:
             decision = fsm.decide(rule_inp, dt_s=dt)
 
             if lane_change:
-                change_path = lane_change.update(ego_x, ego_y, ego_yaw_rad, obstacles, lane_key,
+                lane_change.body_size=(ego_len,ego_wid)
+                change_path = lane_change.update(ego_x, ego_y, ego_yaw_rad, raw_obs_list, lane_key,
                                                  decision.request_lane_shift_m > 0, end_xy, ego_speed)
                 if change_path:
-                    print(f"[车道切换] {lane_key} -> {lane_change.destination}", flush=True)
+                    print(f"[车道切换] {lane_key} -> {lane_change.destination} 低速车身核验={bool(lane_change.clearance_path)}", flush=True)
                     cached_path = change_path
                     last_proj_idx = None
 
@@ -683,8 +1004,24 @@ def run_once() -> None:
                     exact_stop_gap_m=decision.exact_stop_gap_m,
                 )
             # 常规稳健提速上限：直道/缓弯 10.0 m/s (36 km/h)，兼顾不超时与极低加速度
-            target_v = min(target_v, 10.0, decision.speed_limit_mps)
+            timed_cruise=(needs_road_pace and decision.state==BehaviorState.CRUISE
+                          and lane_change is None and parking is None and tl_dist is None
+                          and not need_exact_stop_5s)
+            cruise_cap=min(14.8,decision.speed_limit_mps) if timed_cruise else 10.0
+            target_v = cruise_cap if timed_cruise else min(target_v,cruise_cap,decision.speed_limit_mps)
+            if green_deadlock_creep:
+                target_v = min(target_v, 0.35)
 
+            guided_maneuver_is_clear=False
+            if lane_change and lane_change.clearance_path and decision.state in (BehaviorState.FOLLOW_5M,BehaviorState.CRUISE,BehaviorState.LEFT_OVERTAKE):
+                guide=lane_change.clearance_path
+                index=min(range(len(guide)),key=lambda k:math.hypot(guide[k].x-ego_x,guide[k].y-ego_y))
+                if lane_change.path_is_clear(guide[index:],raw_obs_list):
+                    guided_maneuver_is_clear=True
+                    target_v=min(2.4,decision.speed_limit_mps)
+                else:
+                    target_v=0.0
+                    decision.force_hold_stop=True
             if lane_change and lane_change.origin is not None and not lane_change.merging and end_xy:
                 remaining,cross_track=world_to_vehicle_frame(ego_x,ego_y,rule_yaw,*end_xy)
                 if abs(cross_track)>2.0 and remaining<3.0:
@@ -700,10 +1037,19 @@ def run_once() -> None:
                 else:
                     waiting_for_merge=None
             parking_active = "泊车" in sub_name
-            close_to_slot=dist_to_end is not None and dist_to_end<=37
-            if parking_active and parking is None and (not is_continuous or close_to_slot):
-                parking = _parking_plan(raw_obs_list, end_xy, ego_x, ego_y, ego_yaw_rad, pitch_deg,
-                                        lat_params.wheelbase_m, sub_name if is_continuous else "")
+            close_to_slot = dist_to_end is not None and dist_to_end <= 37
+            vertical_ready = (
+                not is_continuous
+                or "垂直" not in sub_name
+                or (dist_to_end is not None and dist_to_end <= 15.0)
+                or _is_on_vertical_aisle(raw_obs_list, end_xy, ego_x, ego_y, ego_yaw_rad, static_data.roads)
+            )
+            if parking_active and parking is None and (not is_continuous or (close_to_slot and vertical_ready)):
+                parking = _parking_plan(
+                    raw_obs_list, end_xy, ego_x, ego_y, ego_yaw_rad, pitch_deg,
+                    lat_params.wheelbase_m, sub_name if is_continuous else "",
+                    roads=static_data.roads if is_continuous else (),
+                )
                 if parking:
                     print(f"[泊车路径] 类型={parking.slot.slot_type.value} 朝向={math.degrees(parking.slot.slot_yaw_rad):.1f} 准备点={parking.segments[0].waypoints[-1]} 目标后轴={parking.segments[-1].waypoints[-1]}", flush=True)
             parking_reverse = False
@@ -743,10 +1089,16 @@ def run_once() -> None:
                 position = (ego_x, ego_y)
                 clear_road = (decision.state == BehaviorState.CRUISE and decision.lead_distance_m is None
                               and not parking_active and target_v > 3.0 and not decision.force_hold_stop)
-                if not clear_road or progress_anchor is None or math.dist(position, progress_anchor) >= 3.0:
-                    progress_anchor = position
-                    progress_anchor_time = now
-                is_movement_stalled = clear_road and now-progress_anchor_time >= 18.0
+                static_overtake_queue=(allow_left_overtake and decision.state==BehaviorState.FOLLOW_5M
+                                       and decision.lead_speed_mps is not None
+                                       and abs(decision.lead_speed_mps)<0.15 and abs(ego_speed)<0.12
+                                       and not (lane_change and lane_change.merging))
+                watch_progress=clear_road or static_overtake_queue
+                if not watch_progress or progress_anchor is None or math.dist(position,progress_anchor)>=3.0:
+                    progress_anchor=position
+                    progress_anchor_time=now
+                stalled_for=now-progress_anchor_time
+                is_movement_stalled=(clear_road and stalled_for>=18.0) or (static_overtake_queue and stalled_for>=32.0)
                 rec_act = recovery.update(
                     element_id=repr(element),
                     speed_mps=ego_speed,
@@ -757,7 +1109,7 @@ def run_once() -> None:
                     remaining_elements_count=1,
                     is_movement_stalled=is_movement_stalled,
                 )
-                if rec_act=="RETRY" and (abs(ego_speed)<0.15 or is_movement_stalled) and target_v>0.5:
+                if rec_act=="RETRY" and (is_movement_stalled or abs(ego_speed)<0.15 and target_v>0.5):
                     location=(ego_x,ego_y)
                     if element in failed_at and math.dist(failed_at[element],location)<2.0:
                         print(f"[相同停滞位置] {sub_name} 已重试且仍在原处，记录本段并继续",flush=True)
@@ -811,7 +1163,13 @@ def run_once() -> None:
                     cmd.steering = max(-1, min(1, (curve + 0.95*yaw_error - 0.32*proj.lateral_error_m)/0.265))
                 last_proj_idx = proj.nearest_index
                 # 前方 18m 曲率预瞄限速：急弯(R=3m直角弯等)提前平滑降至 ~2.5 m/s，压住横向加速度 <= 2.2 m/s²
-                v_curve_ahead = _compute_lookahead_curve_speed(cached_path, proj.nearest_index)
+                if timed_cruise:
+                    v_curve_ahead = _compute_lookahead_curve_speed(
+                        cached_path, proj.nearest_index, lookahead_m=55,
+                        max_lat_a=3.30, decel_a=2.30, cruise_cap=cruise_cap,
+                    )
+                else:
+                    v_curve_ahead = _compute_lookahead_curve_speed(cached_path, proj.nearest_index)
                 target_v = min(target_v, v_curve_ahead)
                 max_lat_err = max(max_lat_err, abs(proj.lateral_error_m))
                 lat_err_val = proj.lateral_error_m
@@ -848,6 +1206,11 @@ def run_once() -> None:
                 exact_d_rem <= 0.12
                 or (ego_speed > 0.15 and exact_d_rem <= (ego_speed * ego_speed) / (2.0 * 1.45) + 0.25)
             )
+            if is_continuous and need_exact_stop_5s and pitch_deg>3 and exact_d_rem is not None:
+                # 坡上断油自身会减速，平地的提前制动余量会让车在目标前停住再倒溜。
+                grade_decel=9.81*math.sin(math.radians(pitch_deg))
+                stopping_distance=max(0.0,ego_speed)**2/(2*max(1.45,grade_decel+0.6))
+                exact_stop_active=exact_d_rem<=0.12 or exact_d_rem<=stopping_distance+0.10
             if park_remaining is not None:
                 exact_d_rem = park_remaining
                 exact_stop_active = park_remaining <= 0.10 or (abs(ego_speed) > 0.15 and park_remaining <= ego_speed ** 2 / 2.9 + 0.08)
@@ -874,12 +1237,14 @@ def run_once() -> None:
                     if exact_stop_active and exact_d_rem is not None:
                         # 闭环定距柔停：实时按剩余距离反算期望减速度 a_req = v^2 / (2 * d_rem)
                         d_rem = max(0.06, exact_d_rem)
-                        a_req = min(3.2, max(0.8, (ego_speed * ego_speed) / (2.0 * d_rem)))
-                        des_brk = min(0.092, max(0.024, a_req / 46.0))
+                        a_req = min(3.0, max(0.8, (ego_speed * ego_speed) / (2.0 * d_rem)))
+                        stop_brk_cap = 0.058 if parking is not None else (0.072 if is_continuous else 0.092)
+                        des_brk = min(stop_brk_cap, max(0.022, a_req / 46.0))
                     else:
-                        des_brk = min(0.090, max(0.032, 0.038 * abs(ego_speed)))
-                    if a_30hz < -3.4:
-                        smooth_brake = 0.025
+                        stop_brk_cap = 0.058 if parking is not None else (0.068 if is_continuous else 0.090)
+                        des_brk = min(stop_brk_cap, max(0.026, 0.032 * abs(ego_speed)))
+                    if a_30hz < (-2.8 if is_continuous else -3.4):
+                        smooth_brake = 0.020
                     else:
                         smooth_brake = des_brk
                     cmd.brake = smooth_brake
@@ -917,6 +1282,9 @@ def run_once() -> None:
                         ramp_rate = 0.040 if ego_speed > 4.6 else 0.0045
                         if (allow_left_overtake or is_continuous) and ego_speed>4.65 and target_v>6.5 and abs(a_30hz)<0.4:
                             ramp_rate = 0.24
+                            if (lane_change and lane_change.origin and not lane_change.merging
+                                    and decision.lead_distance_m is None and abs(cmd.steering)<0.10):
+                                ramp_rate = 0.52
                         cruise_thr = min(thr_cap, cruise_thr + ramp_rate * dt)
                     # 一档平台约 4.78m/s；首次升档时持续大油门造成加速度尖峰。
                     # 给出一个升档脉冲后先松油门，车速反馈进入二档再闭环补油。
@@ -928,7 +1296,8 @@ def run_once() -> None:
                             # 仅在超车后回归本车道的剩余距离不足时使用升档脉冲。
                             # 近期短脉冲的实测反馈显示 0.82 仍在一档平台。
                             short_return = (lane_change is not None and lane_change.origin is not None
-                                            and dist_to_end is not None and dist_to_end < ego_speed * 12)
+                                            and not lane_change.merging and abs(cmd.steering)<0.18
+                                            and decision.lead_distance_m is None)
                             open_segment = (is_continuous and target_v >= 6.5 and abs(cmd.steering)<0.18
                                             and decision.lead_distance_m is None and not decision.force_hold_stop)
                             cruise_thr = 0.87 if short_return or open_segment else 0.82
@@ -945,13 +1314,19 @@ def run_once() -> None:
                 cmd.throttle = 0.0
                 cmd.gear = GearMode.DRIVE
                 v_err = ego_speed - target_v
-                brk_cap = 0.18 if decision.state == BehaviorState.PEDESTRIAN_YIELD else 0.088
-                des_brk = min(brk_cap, max(0.022, 0.026 + 0.042 * v_err))
+                brk_cap = 0.18 if decision.state == BehaviorState.PEDESTRIAN_YIELD else (0.064 if is_continuous else 0.088)
+                des_brk = min(brk_cap, max(0.022, 0.024 + (0.032 if is_continuous else 0.042) * v_err))
+                if decision.state==BehaviorState.RED_LIGHT_STOP and tl_dist is not None:
+                    available=tl_dist-ego_len/2-1.5
+                    if available>4:
+                        required=ego_speed**2/(2*available)
+                        if required<3.0:
+                            des_brk=min(des_brk,max(0.028,(required+0.65)/46))
                 if is_continuous and now-element_started_at<1.0 and decision.state==BehaviorState.CRUISE:
                     # SDK 重新摆车时速度直接变为初始速度。普通巡航渐进制动以免叠加初始化的减速瞬变。
                     des_brk=min(des_brk,0.025+0.025*max(0.0,now-element_started_at))
-                if a_30hz < -3.3 and decision.state != BehaviorState.PEDESTRIAN_YIELD:
-                    smooth_brake = 0.022
+                if a_30hz < (-2.7 if is_continuous else -3.3) and decision.state != BehaviorState.PEDESTRIAN_YIELD:
+                    smooth_brake = 0.018
                 else:
                     smooth_brake = des_brk
                 cmd.brake = smooth_brake
@@ -966,15 +1341,15 @@ def run_once() -> None:
                 else:
                     cmd.throttle = max(0.0085, uphill_throttle) if (ego_speed < target_v and a_30hz <= 0.35) else 0.0
 
-            if (is_continuous and not parking_active and pitch_deg>3 and not should_stop
-                    and cmd.gear==GearMode.DRIVE and target_v>ego_speed+0.12):
-                # 二档进入长坡时，仅给一档起步油门会溜坡。按有符号车速及实测加速度闭环补扭矩。
-                desired=min(1.2,max(0.3,(target_v-ego_speed)*0.6))
-                hill_throttle=min(0.34,max(0.014,hill_throttle+
-                                    0.045*dt*max(-4,min(4,desired-a_30hz))))
-                if a_30hz<2:
-                    cmd.throttle=max(cmd.throttle,hill_throttle)
-                    cmd.brake=0.0
+            if is_continuous and not parking_active and pitch_deg>3:
+                # 坡上已建立的维持油门在短时松油后仍有效，直至离坡或停稳（15°坡需足额扭矩防止倒溜）。
+                if not should_stop and cmd.gear==GearMode.DRIVE:
+                    desired=max(-1.0,min(1.2,(target_v-ego_speed)*0.85))
+                    hill_throttle=min(0.34,max(0.014,hill_throttle+
+                                        0.045*dt*max(-4,min(4,desired-a_30hz))))
+                    if ego_speed<target_v+0.08 and a_30hz<2:
+                        cmd.throttle=max(cmd.throttle,hill_throttle)
+                        cmd.brake=0.0
             else:
                 hill_throttle=0.0
             low_speed_approach=(parking is not None and not parking_reverse and park_remaining is not None
@@ -985,7 +1360,7 @@ def run_once() -> None:
             # 在 0.4～2m/s 仍持续失速，因此补油要保持至速度恢复。
             launch_delay = 0.9 if element_has_rolled else 6.0
             if (is_continuous and cmd.gear==GearMode.DRIVE and target_v>1.0
-                    and abs(ego_speed)<4.65 and (low_speed_approach or unblocked_cruise) and cmd.brake==0):
+                    and abs(ego_speed)<4.65 and (low_speed_approach or unblocked_cruise or guided_maneuver_is_clear) and cmd.brake==0):
                 turn_stall_s += dt
                 filtered_drive_accel += min(1.0,dt/0.28)*(a_30hz-filtered_drive_accel)
                 if turn_stall_s>launch_delay:
@@ -1000,6 +1375,27 @@ def run_once() -> None:
                 turn_stall_s=0.0
                 low_speed_throttle=0.0
                 filtered_drive_accel=0.0
+
+            if timed_cruise and unblocked_cruise and cmd.gear==GearMode.DRIVE:
+                # 路径时限较紧时持续闭环补油。出弯目标速度上调后利用实测加速度快速恢复，
+                # 转向中按已测横向加速度压低纵向需求，保持合加速度余量。
+                pace_accel+=min(1.0,dt/0.20)*(a_30hz-pace_accel)
+                speed_gap=target_v-ego_speed
+                if ego_speed>2.35 and speed_gap>0.35 and cmd.brake==0:
+                    budget=math.sqrt(max(0.0,4.4**2-a_lat*a_lat))
+                    demand=min(2.45,0.90*speed_gap,max(0.0,budget-0.55))
+                    change=max(-3.0,min(2.0,demand-pace_accel))
+                    pace_throttle=max(0.013,min(0.245,pace_throttle+0.13*dt*change))
+                    if a_30hz<demand+0.3:
+                        cmd.throttle=max(cmd.throttle,pace_throttle)
+                    if a_30hz>max(2.75,budget):
+                        cmd.throttle=min(cmd.throttle,0.023)
+                        pace_throttle*=0.82
+                else:
+                    pace_throttle=0.014
+            else:
+                pace_throttle=0.014
+                pace_accel=0.0
 
             if parking_reverse and cmd.gear != GearMode.PARKING:
                 cmd.gear = GearMode.REVERSE
@@ -1063,6 +1459,15 @@ def run_once() -> None:
                     "mv_gear": enum_to_int(getattr(ego, "gear", None), -1),
                     "traffic_light_state": tl_state.name if tl_state is not None else "",
                     "traffic_light_dist_m": round(tl_dist, 3) if tl_dist is not None else "",
+                    "exit_clear_m": round(exit_clear, 3) if exit_clear is not None else "",
+                    "exit_vehicle_observations": tuple(
+                        (round(o.pos_x, 2), round(o.pos_y, 2), round(o.vel_x, 2), round(o.vel_y, 2))
+                        for o in raw_obs_list
+                        if enum_to_int(o.type) in (ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS)
+                        and math.hypot(o.pos_x - ego_x, o.pos_y - ego_y) < 90.0
+                    ) if "绿灯禁行" in sub_name and step_idx % 30 == 0 else "",
+                    "lead_gap_m": round(decision.lead_distance_m, 3) if decision.lead_distance_m is not None else "",
+                    "guided_maneuver": guided_maneuver_is_clear,
                     "traffic_lights_snapshot": tuple(
                         (light.road_id, round(light.position.x, 2), round(light.position.y, 2),
                          light.left_state.name, light.straight_state.name, light.right_state.name)

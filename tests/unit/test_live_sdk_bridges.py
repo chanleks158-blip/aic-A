@@ -123,3 +123,7 @@ def test_real_metacar_multiagent_import_and_task_state_sync() -> None:
     assert fb.signal_a_confirmed and fb.signal_b_confirmed and fb.signal_c_confirmed
     assert fb.roadblock_scanned is True
     assert fb.junction_auth_granted_to == "Car_A"
+
+    mock_task_state.intersection_owner = ""
+    updated = LiveMultiAgentBridge.sync_platform_feedback_from_task_state(mock_task_state, fb)
+    assert updated.junction_auth_granted_to is None

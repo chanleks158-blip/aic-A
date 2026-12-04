@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from src.adapters.live_multiagent_bridge import LiveMultiAgentBridge
 from src.adapters.schemas import GearMode, VehicleControlCmd
-from src.driving.controllers import PurePursuitController, LateralParams
+from src.driving.controllers import StanleyController, LateralParams
 from src.driving.geometry import resample_polyline, world_to_vehicle_frame
 from src.logistics.topology import PortEdge, PortNode, PortRoadNetwork, LogisticsVehicleRole
 
@@ -78,6 +78,42 @@ def static_clearances(network, objects):
     return shapes
 
 
+def forward_clearance(xy, yaw, steering, vehicle, shapes, distance, *, reverse=False):
+    """由当前实测车身姿态和转角外推短弧，测量距首个相交位置的行程。"""
+    hl,hw=vehicle.length_m/2+0.10,vehicle.width_m/2+0.10
+    x,y=xy
+    reach=math.hypot(hl,hw)+distance
+    near=[shape for shape in shapes if abs(x-shape[0])<reach+shape[4]+shape[5]
+          and abs(y-shape[1])<reach+shape[4]+shape[5]]
+    if not near:
+        return distance
+    count=math.ceil(distance/0.35)
+    step=(-distance if reverse else distance)/count
+    turn=-step*math.tan(math.radians(32)*steering)/max(2.5,vehicle.length_m*0.59)
+    def penetration(shape, x, y, yaw):
+        cx,cy,co,si,ol,ow=shape
+        ca,sa=math.cos(yaw),math.sin(yaw)
+        dx,dy=cx-x,cy-y
+        parallel,cross=abs(ca*co+sa*si),abs(sa*co-ca*si)
+        return min(hl+ol*parallel+ow*cross-abs(dx*ca+dy*sa),
+                   hw+ol*cross+ow*parallel-abs(-dx*sa+dy*ca),
+                   ol+hl*parallel+hw*cross-abs(dx*co+dy*si),
+                   ow+hl*cross+hw*parallel-abs(-dx*si+dy*co))
+
+    previous=[max(0.0,penetration(obj,x,y,yaw)) if reverse else 0.0 for obj in near]
+    for i in range(count):
+        x+=step*math.cos(yaw+turn/2)
+        y+=step*math.sin(yaw+turn/2)
+        yaw+=turn
+        for j,obj in enumerate(near):
+            depth=max(0.0,penetration(obj,x,y,yaw))
+            # 若车头已接触，允许倒车单调退出该接触；后方新增相交仍立即停车。
+            if depth>0 and depth>=previous[j]-0.003:
+                return i*abs(step)
+            previous[j]=depth
+    return distance
+
+
 def get_xy(obj):
     area=obj.uncertainty_region
     if area and area.shape.lower()=="rectangle" and area.minimum and area.maximum:
@@ -85,6 +121,27 @@ def get_xy(obj):
     if area and area.shape.lower() in ("circle","circular") and area.center:
         return (area.center.x,area.center.y)
     return (obj.position.x,obj.position.y) if obj.position is not None else None
+
+
+def obstructed_view(start,end,shapes):
+    dx,dy=end[0]-start[0],end[1]-start[1]
+    for cx,cy,co,si,hl,hw in shapes:
+        if (abs(cx-(start[0]+end[0])/2)>abs(dx)/2+hl+hw
+                or abs(cy-(start[1]+end[1])/2)>abs(dy)/2+hl+hw):
+            continue
+        rx,ry=start[0]-cx,start[1]-cy
+        lo,hi=0.0,1.0
+        for val,step,radius in ((rx*co+ry*si,dx*co+dy*si,hl),(-rx*si+ry*co,-dx*si+dy*co,hw)):
+            if abs(step)<1e-8:
+                if abs(val)>radius:
+                    hi=-1
+                    break
+            else:
+                a,b=sorted(((-radius-val)/step,(radius-val)/step))
+                lo,hi=max(lo,a),min(hi,b)
+        if hi>lo+1e-6:
+            return True
+    return False
 
 
 def nearest(network,point):
@@ -159,7 +216,7 @@ def route(network,xy,target,role,blocked,allow_cross):
     return resample_polyline([xy]+[(network.nodes[k].x,network.nodes[k].y) for k in keys]+[target])
 
 
-def choose_survey_target(vid,xy,other_positions,points,explored,goals,network,role,blocked):
+def choose_survey_target(vid,xy,other_positions,points,explored,goals,network,role,blocked,priority=()):
     """按可达路线、待观察道路数量和另一巡检车的位置分配视点。"""
     current=goals.get(vid)
     if current is not None and current not in explored:
@@ -170,20 +227,72 @@ def choose_survey_target(vid,xy,other_positions,points,explored,goals,network,ro
     def cost(index):
         point=points[index]
         overlap=max((max(0,36-math.dist(point,other)) for other in other_positions),default=0)
-        return math.dist(xy,point)+overlap
-    shortlist=sorted(available,key=cost)[:6]
+        return math.dist(xy,point)+overlap+(45 if priority and index not in priority else 0)
+    shortlist=sorted(available,key=cost)[:12]
     options=[]
     for index in shortlist:
         path=route(network,xy,points[index],role,blocked,False)
         if not path:
             continue
         gain=sum(math.dist(points[index],points[k])<=25 for k in available)
-        options.append((path[-1].s_m/max(1,math.sqrt(gain))+cost(index)*0.15,index))
+        options.append((path[-1].s_m/max(1,math.sqrt(gain))+cost(index)*0.35,index))
+        if len(options)>=4:
+            break
     if not options:
         return None
     index=min(options)[1]
     goals[vid]=index
     return points[index]
+
+
+def roadside_views(network):
+    """在官方车道上保留位置、行车朝向及车身通行余量。"""
+    views = []
+    for edge in network.edges.values():
+        if edge.length_m < 0.6 or edge.min_clear_width_m < 2.75:
+            continue
+        a,b = network.nodes[edge.u], network.nodes[edge.v]
+        if edge.u.rsplit("/",1)[0] != edge.v.rsplit("/",1)[0]:
+            continue
+        views.append(((a.x,a.y), math.atan2(b.y-a.y,b.x-a.x)))
+    return views
+
+
+def observation_view(views, location, observer, reserved, excluded):
+    """用目标公开位置选前方可见的道路视点，给另一辆车留出独立的观测基线。"""
+    choices = []
+    for point, heading in views:
+        dx,dy = location[0]-point[0], location[1]-point[1]
+        distance = math.hypot(dx,dy)
+        if not 7.0 <= distance <= 23.0:
+            continue
+        if dx*math.cos(heading)+dy*math.sin(heading) < 0.70*distance:
+            continue
+        if reserved is not None and math.dist(point,reserved) < 7.0:
+            continue
+        if any(math.dist(point,prior)<5.0 for prior in excluded):
+            continue
+        choices.append((math.dist(observer,point)+0.4*abs(distance-15),point))
+    return min(choices)[1] if choices else None
+
+
+def roadblock_scan_point(views, location, observer, hardware, network, role, blocked):
+    """在路障可见后，从道路上选一个满足 10 米交互距离的观测位。"""
+    options=[]
+    for point,heading in views:
+        dx,dy=location[0]-point[0],location[1]-point[1]
+        distance=math.hypot(dx,dy)
+        if not 6.5<=distance<=9.1 or dx*math.cos(heading)+dy*math.sin(heading)<0.65*distance:
+            continue
+        if obstructed_view(point,location,hardware):
+            continue
+        options.append((math.dist(observer,point),point))
+    viable=[]
+    for _,candidate in sorted(options)[:8]:
+        path=route(network,observer,candidate,role,blocked,False)
+        if path:
+            viable.append((path[-1].s_m,candidate))
+    return min(viable)[1] if viable else None
 
 
 def run():
@@ -211,38 +320,60 @@ def run():
         network=make_network(static.roads)
         print(f"[道路网络] 节点={len(network.nodes)} 边={len(network.edges)}",flush=True)
         hardware=static_clearances(network,static.static_objects)
+        views=roadside_views(network)
+        observation_goals={}
+        visited_views={}
+        view_arrivals={}
         fleet=static.vehicles
         print("[车辆角色] "+str([(v.vehicle_id,v.role) for v in fleet]),flush=True)
         signal_ids={v.vehicle_id for v in fleet if any(k in (v.role+" "+v.display_name).lower() for k in ("scout","inspect","signal","patrol","巡检","侦察"))}
         truck_ids={v.vehicle_id for v in fleet if any(k in (v.role+" "+v.display_name).lower() for k in ("truck","transport","carrier","cargo","运输", "卡车"))}
         vehicles={v.vehicle_id:v for v in fleet}
+        for role,ids in ((LogisticsVehicleRole.SIGNAL_CAR,signal_ids),(LogisticsVehicleRole.TRUCK,truck_ids)):
+            if ids:
+                network.vehicle_widths[role]=max(vehicles[vid].width_m for vid in ids)+0.10
         trucks=sorted(truck_ids)
         paths={}
         keys={}
         survey_leader=None
+        assigned_signal=None
         seen_block=None
         block_location=None
         block_detective=None
+        scan_point=None
+        scan_location=None
         seen_cross=None
         sweep_goals={}
         sweep_points=[]
-        for road in static.roads:
+        main_points=set()
+        def main_road(road):
+            return any(part in {"main","inspection"} for part in road.id.lower().split("_"))
+        for road in sorted(static.roads,key=main_road,reverse=True):
             for lane in road.lanes:
                 if len(lane.path_points)<2:
                     continue
                 first,last=lane.path_points[0],lane.path_points[-1]
                 midpoint=((first.x+last.x)/2,(first.y+last.y)/2)
                 if all(math.dist(midpoint,p)>18 for p in sweep_points):
+                    if main_road(road):
+                        main_points.add(len(sweep_points))
                     sweep_points.append(midpoint)
         explored=set()
         active_scan=False
         blocked_contacts={}
-        controllers={v.vehicle_id:PurePursuitController(LateralParams(wheelbase_m=max(2.5,v.length_m*.59))) for v in fleet}
+        controllers = {
+            v.vehicle_id: StanleyController(LateralParams(
+                wheelbase_m=max(2.5, v.length_m * 0.59), stanley_k=2.4
+            )) for v in fleet
+        }
+        path_indexes = {}
+        last_motion_sample = {}
         last_attempt={}
         stuck_since={}
         backing_until={}
         turn_bias={}
         escape_count={}
+        escape_origin={}
         entered=set()
         passed=set()
         assignments={}
@@ -296,8 +427,25 @@ def run():
                         for i,point in enumerate(sweep_points):
                             dx,dy=point[0]-sx,point[1]-sy
                             distance=math.hypot(dx,dy)
-                            if distance<4 or (distance<20 and dx*math.cos(heading)+dy*math.sin(heading)>0.5*distance):
+                            if i in explored:
+                                continue
+                            if distance<4 or (distance<25 and dx*math.cos(heading)+dy*math.sin(heading)>0.55*distance
+                                              and not obstructed_view((sx,sy),point,hardware)):
                                 explored.add(i)
+                if key_obj and key_obj.object_id!=assigned_signal:
+                    assigned_signal=key_obj.object_id
+                    options=[]
+                    for scout in states:
+                        if scout.vehicle_id not in signal_ids:
+                            continue
+                        point=scout.pose.pos_x,scout.pose.pos_y
+                        candidate=route(network,point,get_xy(key_obj),LogisticsVehicleRole.SIGNAL_CAR,blocked,False)
+                        if candidate:
+                            options.append((candidate[-1].s_m,scout.vehicle_id))
+                    survey_leader=min(options)[1] if options else None
+                    if survey_leader in sweep_goals:
+                        sweep_goals.pop(survey_leader)
+                    print(f"[信号分工] {assigned_signal} 由 {survey_leader} 沿可达道路前往",flush=True)
                 cmds={}
                 for vehicle in states:
                     vid=vehicle.vehicle_id
@@ -309,8 +457,15 @@ def run():
                     xy=(vehicle.pose.pos_x,vehicle.pose.pos_y)
                     yaw=-math.radians(vehicle.pose.ori_z)
                     speed=abs(vehicle.speed_mps)
+                    last_time, last_speed = last_motion_sample.get(vid, (now - 0.1, speed))
+                    step_s = max(0.03, min(0.5, now - last_time))
+                    acceleration = (speed - last_speed) / step_s
+                    last_motion_sample[vid] = (now, speed)
                     controls=VehicleControlCmd(gear=GearMode.PARKING,brake=0.35)
                     target=None
+                    viewing_berth=False
+                    scanning=False
+                    projection=None
                     def interact(obj,action,payload=None):
                         k=(vid,obj.object_id,action)
                         if action not in task.allowed_actions or now-last_attempt.get(k,-1e9)<0.9:
@@ -327,7 +482,7 @@ def run():
                             if seen_block is None:
                                 print(f"[路障可见] {vid} 首次看到 {visible.object_id}，距离 {visible.distance_m:.1f}m",flush=True)
                             seen_block=visible
-                            if role==LogisticsVehicleRole.SIGNAL_CAR:
+                            if role==LogisticsVehicleRole.SIGNAL_CAR and block_detective is None:
                                 block_detective=vid
                             observed_xy=get_xy(visible)
                             if observed_xy:
@@ -353,9 +508,6 @@ def run():
                     cx=get_xy(cross) if cross else None
                     if role==LogisticsVehicleRole.SIGNAL_CAR:
                         if key_obj and state.verified_signal_count<state.total_signal_count:
-                            ordered=sorted((v for v in states if v.vehicle_id in signal_ids),key=lambda v: math.dist((v.pose.pos_x,v.pose.pos_y),get_xy(key_obj)))
-                            if survey_leader is None and ordered:
-                                survey_leader=ordered[0].vehicle_id
                             if survey_leader==vid:
                                 target=get_xy(key_obj)
                             else:
@@ -367,14 +519,49 @@ def run():
                                     scouts=[v for v in states if v.vehicle_id in signal_ids]
                                     block_detective=min(scouts,key=lambda v:math.dist((v.pose.pos_x,v.pose.pos_y),block_location)).vehicle_id
                                 if vid==block_detective:
-                                    target=block_location
+                                    scanning=True
+                                    if scan_location is None or math.dist(scan_location,block_location)>2:
+                                        scan_location=block_location
+                                        scan_point=roadblock_scan_point(views,block_location,xy,hardware,
+                                                                        network,role,blocked)
+                                        print(f"[路障抵近] {vid} 可行道路观察点={scan_point}",flush=True)
+                                    target=scan_point or block_location
+                                else:
+                                    others=[(v.pose.pos_x,v.pose.pos_y) for v in states
+                                            if v.vehicle_id in signal_ids and v.vehicle_id!=vid]
+                                    target=choose_survey_target(vid,xy,others,sweep_points,explored,sweep_goals,
+                                                                network,role,blocked,main_points)
                             else:
                                 others=[(v.pose.pos_x,v.pose.pos_y) for v in states if v.vehicle_id in signal_ids and v.vehicle_id!=vid]
-                                target=choose_survey_target(vid,xy,others,sweep_points,explored,sweep_goals,network,role,blocked)
+                                target=choose_survey_target(vid,xy,others,sweep_points,explored,sweep_goals,network,role,blocked,main_points)
                         elif berths:
                             unresolved=[s for s in berths if s.information_level_index<3 and get_xy(s)]
                             if unresolved:
-                                target=get_xy(unresolved[0])
+                                berth=unresolved[0]
+                                location=get_xy(berth)
+                                pair=(vid,berth.object_id)
+                                excluded=visited_views.setdefault(pair,[])
+                                goal=observation_goals.get(pair)
+                                if goal and math.dist(xy,goal[0])<2.1:
+                                    view_arrivals.setdefault(pair,now)
+                                elapsed_at_view=now-view_arrivals.get(pair,now)
+                                in_sight=any(o.object_id==berth.object_id for o in obs.visible_objects)
+                                if goal and (math.dist(goal[1],location)>5 or elapsed_at_view>32
+                                             or (elapsed_at_view>6 and not in_sight)):
+                                    excluded.append(goal[0])
+                                    observation_goals.pop(pair)
+                                    view_arrivals.pop(pair,None)
+                                    goal=None
+                                if goal is None:
+                                    other=next((g[0] for (car,obj),g in observation_goals.items()
+                                                if car!=vid and obj==berth.object_id),None)
+                                    viewpoint=observation_view(views,location,xy,other,excluded)
+                                    if viewpoint:
+                                        goal=(viewpoint,location)
+                                        observation_goals[pair]=goal
+                                if goal:
+                                    target=goal[0]
+                                    viewing_berth=True
                     elif scanned and cx:
                         if intersection_center!=cx:
                             intersection_center=cx
@@ -415,20 +602,44 @@ def run():
                                 if target and math.dist(xy,target)<2.5 and speed<0.08:
                                     interact(berth,"deliver")
                     distance=math.dist(xy,target) if target else 0
-                    stop_dist=3.5 if role==LogisticsVehicleRole.SIGNAL_CAR else 1.5
+                    stop_dist=1.15 if scanning and scan_point else 1.35 if viewing_berth else (3.5 if role==LogisticsVehicleRole.SIGNAL_CAR else 1.5)
                     if target and distance>stop_dist:
                         signature=(target,tuple(sorted(blocked)),state.intersection_owner==vid)
                         if keys.get(vid)!=signature:
                             paths[vid]=route(network,xy,target,role,blocked,state.intersection_owner==vid)
                             keys[vid]=signature
+                            path_indexes[vid] = 0
+                            controllers[vid].reset()
                             print(f"[车辆路线] {vid} 目标={target} 路点={len(paths[vid])}",flush=True)
                         path=paths.get(vid)
+                        if not path and viewing_berth:
+                            excluded.append(target)
+                            observation_goals.pop(pair,None)
+                            view_arrivals.pop(pair,None)
                         if not path and vid in sweep_goals:
                             explored.add(sweep_goals.pop(vid))
                         if path:
-                            steering,_=controllers[vid].compute_steering_cmd(*xy,yaw,speed,path,dt_s=0.1)
-                            goal_v=min(3.4,math.sqrt(max(0,2*(distance-stop_dist))))
-                            controls=VehicleControlCmd(gear=GearMode.DRIVE,steering=steering,throttle=0.16 if speed<goal_v else 0,brake=0.1 if speed>goal_v+0.2 else 0)
+                            # [Student-Design-Point] 按前轴到官方车道中心的偏差回正，
+                            # 以路径弧长预判弯道；在回环交叉处保持当前行驶段。
+                            steering, projection = controllers[vid].compute_steering_cmd(
+                                *xy, yaw, speed, path, dt_s=step_s,
+                                hint_index=path_indexes[vid], lateral_limits=(0.0, 0.0)
+                            )
+                            index = projection.nearest_index
+                            path_indexes[vid] = index
+                            ahead = path[index:index + 18]
+                            curvature = max(abs(point.curvature) for point in ahead)
+                            goal_v = min(3.35, math.sqrt(1.5 / max(curvature, 0.01)),
+                                         math.sqrt(1.5 * max(0, distance - stop_dist)))
+                            if abs(projection.lateral_error_m) > 0.65 or abs(projection.heading_error_rad) > 0.55:
+                                goal_v = min(goal_v, 1.7)
+                            predicted = speed + 0.25 * max(0.0, min(4.0, acceleration))
+                            error = goal_v - predicted
+                            controls = VehicleControlCmd(
+                                gear=GearMode.DRIVE, steering=steering,
+                                throttle=min(0.14, max(0.0, 0.12 * error)),
+                                brake=min(0.18, max(0.0, -0.09 * error)),
+                            )
                     if role==LogisticsVehicleRole.TRUCK and cx and state.intersection_owner!=vid and math.dist(xy,cx)<8.2:
                         controls=VehicleControlCmd(gear=GearMode.PARKING,brake=0.4)
                     if controls.throttle>0:
@@ -440,13 +651,36 @@ def run():
                             if 0<ahead<separation+1.1+speed*0.65 and abs(left)<2.3:
                                 controls=VehicleControlCmd(gear=GearMode.DRIVE,brake=0.20)
                                 break
+                    if projection is not None and role==LogisticsVehicleRole.SIGNAL_CAR and (controls.throttle>0 or speed>0.1):
+                        horizon=max(1.6,0.45*speed+speed*speed/3.8)
+                        steering=controls.steering
+                        room=forward_clearance(xy,yaw,steering,vehicles[vid],hardware,horizon)
+                        if room<horizon:
+                            # 只在本车道内小幅修正。没有足够制动距离时停车，让既有退让流程选路。
+                            adjusted=None
+                            if abs(projection.lateral_error_m)<0.55:
+                                for delta in (-0.15,0.15,-0.3,0.3):
+                                    test=max(-1.0,min(1.0,steering+delta))
+                                    if forward_clearance(xy,yaw,test,vehicles[vid],hardware,horizon)>=horizon:
+                                        adjusted=test
+                                        break
+                            if adjusted is not None:
+                                controls.steering=adjusted
+                                controls.throttle=min(0.045,controls.throttle)
+                            else:
+                                controls=VehicleControlCmd(gear=GearMode.DRIVE,steering=steering,
+                                                           brake=0.10 if speed>0.10 else 0.20)
+                                recent_contact[vid]=now
                     if (controls.throttle>0 or now-recent_contact.get(vid,-1e9)<2.0) and speed<0.15 and target:
                         stuck_since.setdefault(vid,now)
                     elif speed>0.35 or not target:
                         stuck_since.pop(vid,None)
+                    if vid in escape_origin and math.dist(xy,escape_origin[vid])>8:
+                        escape_count[vid]=0
+                        escape_origin.pop(vid)
                     if now-stuck_since.get(vid,now)>4.0 and escape_count.get(vid,0)<3:
                         # 只有后方车身可用空间足够才短暂倒离，与路口授权独立。
-                        safe=True
+                        safe=forward_clearance(xy,yaw,-0.3*controls.steering,vehicles[vid],hardware,2.0,reverse=True)>=2.0
                         rear=vehicles[vid].length_m/2+1.0
                         rx,ry=xy[0]-rear*math.cos(yaw),xy[1]-rear*math.sin(yaw)
                         for hx,hy,co,si,hl,hw in hardware:
@@ -459,6 +693,7 @@ def run():
                             safe=False
                         if safe and (role==LogisticsVehicleRole.SIGNAL_CAR or not cx or math.dist(xy,cx)>12):
                             backing_until[vid]=now+1.4
+                            escape_origin.setdefault(vid,xy)
                             escape_count[vid]=escape_count.get(vid,0)+1
                             turn_bias[vid]=-0.3*controls.steering
                             keys.pop(vid,None)

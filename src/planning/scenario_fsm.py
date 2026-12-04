@@ -18,7 +18,7 @@ from enum import Enum
 from typing import List, Optional, Sequence
 
 from src.adapters.schemas import ObstacleInfo, ObstacleType, TrafficLightState
-from src.driving.geometry import world_to_vehicle_frame
+from src.driving.geometry import Waypoint2D, world_to_vehicle_frame
 
 
 class BehaviorState(str, Enum):
@@ -61,6 +61,7 @@ class UrbanRuleInput:
     allow_left_overtake: bool = False
     left_lane_exists_and_dash: bool = False
     obstacles: Sequence[ObstacleInfo] = field(default_factory=tuple)
+    junction_path: Sequence[Waypoint2D] = ()
 
 
 @dataclass
@@ -142,6 +143,31 @@ class UrbanScenarioFSM:
                 continue
             lx, ly = world_to_vehicle_frame(inp.ego_x, inp.ego_y, inp.ego_yaw_rad, obs.pos_x, obs.pos_y)
             speed_obs = math.hypot(obs.vel_x, obs.vel_y)
+            if inp.junction_path:
+                # 使用未来车身走廊检查两车是否同时占用相同空间。邻道静止车辆仍由常规跟车判断。
+                if abs(lx)>60 or abs(ly)>35:
+                    continue
+                start_s=inp.junction_path[0].s_m
+                approach_speed=max(2.2,abs(inp.ego_speed_mps))
+                for wp in inp.junction_path:
+                    arrival=(wp.s_m-start_s)/approach_speed
+                    if arrival>3.8:
+                        break
+                    vx=obs.vel_x*math.cos(wp.yaw_rad)+obs.vel_y*math.sin(wp.yaw_rad)
+                    vy=-obs.vel_x*math.sin(wp.yaw_rad)+obs.vel_y*math.cos(wp.yaw_rad)
+                    # 行经同向车道的车辆由跟车距离闭环处理。
+                    if speed_obs>0.5 and abs(vy)<0.45 and vx>=-0.45:
+                        continue
+                    ox=obs.pos_x+arrival*obs.vel_x
+                    oy=obs.pos_y+arrival*obs.vel_y
+                    forward,side=world_to_vehicle_frame(wp.x,wp.y,wp.yaw_rad,ox,oy)
+                    longitudinal=abs(vx)/speed_obs if speed_obs>0.5 else 1.0
+                    lateral=abs(vy)/speed_obs if speed_obs>0.5 else 0.0
+                    half_length=3.7 if obs.type in (ObstacleType.TRUCK,ObstacleType.BUS) else 2.4
+                    if (abs(forward)<inp.ego_length_m/2+half_length*longitudinal+1.1*lateral+0.5
+                            and abs(side)<inp.ego_width_m/2+half_length*lateral+1.1*longitudinal+0.25):
+                        return True
+                continue
             # 在路口前方 2~28m、横向 18m 内高速接近路口中心的车辆
             if 1.0 <= lx <= 28.0 and abs(ly) <= 18.0:
                 if abs(ly) <= 6.0:

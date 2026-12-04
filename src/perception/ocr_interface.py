@@ -69,6 +69,43 @@ class RapidOCRLazyAdapter(BaseOCREngine):
                 for text, score in (results or [])]
 
 
+    def recognize_sticker_candidate(self, crop, known_prefixes):
+        """仅当字符概率仍支持同场已观察到的字母前缀时，恢复低清编号。"""
+        import re
+        import numpy as np
+        if not known_prefixes:
+            return None
+        recognizer=self._engine.text_rec
+        _,height,width=recognizer.rec_image_shape
+        batch=recognizer.resize_norm_img(crop,max(width/height,crop.shape[1]/crop.shape[0]))
+        predictions=recognizer.session(batch[np.newaxis].astype(np.float32))[0][0]
+        alphabet=recognizer.postprocess_op.character
+        indexes=np.argmax(predictions,axis=1)
+        keep=np.flatnonzero((indexes!=0)&np.r_[True,indexes[1:]!=indexes[:-1]])
+        chars=[alphabet[indexes[i]] for i in keep]
+        if len(chars)<3 or "-" not in chars:
+            return None
+        middle=chars.index("-")
+        tail="".join(chars[middle+1:])
+        if not re.fullmatch(r"[0-9]{1,5}",tail) or not 1<=middle<=3:
+            return None
+        if min(float(predictions[i,indexes[i]]) for i in keep[middle:])<0.70:
+            return None
+        candidates=[]
+        for prefix in known_prefixes:
+            if len(prefix)!=middle:
+                continue
+            probabilities=[float(predictions[keep[j],recognizer.postprocess_op.dict[char]])
+                           for j,char in enumerate(prefix)]
+            if min(probabilities)<0.012:
+                continue
+            preference=sum(np.log(probabilities))
+            candidates.append((preference,prefix+"-"+tail))
+        candidates.sort(reverse=True)
+        if not candidates or (len(candidates)>1 and candidates[0][0]-candidates[1][0]<0.9):
+            return None
+        return candidates[0][1]
+
     def recognize(self, image: Any) -> List[OCRDetection]:
         raw_result, _ = self._engine(image)
         if not raw_result:

@@ -114,8 +114,7 @@ class LiveMultiAgentBridge:
         fb.signal_c_confirmed = verified >= 3
 
         owner = str(getattr(task_state, "intersection_owner", "") or "")
-        if owner:
-            fb.junction_auth_granted_to = owner
+        fb.junction_auth_granted_to = owner or None
 
         for obj in getattr(task_state, "shared_task_objects", []) or []:
             otype = str(getattr(obj, "object_type", "")).lower()
