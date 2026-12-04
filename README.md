@@ -47,11 +47,16 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 
-# 3. 运行不依赖真实SDK的离线评分复算、安全护栏与匿名检查单元测试
-python -m pytest tests/unit -v
+# 3. 运行不依赖真实SDK的离线评分复算、安全护栏、交付入口与匿名检查单元测试
+python -m pytest tests -v
 
-# 4. 运行工作区隔离与提交包匿名性合规自检
-python scripts/check_isolation_and_anonymity.py --root .
+# 4. 运行统一实机入口（先启动等待官方 SDK 握手，再在元动力客户端点击【启动场景】）
+python main.py                    # 自动覆盖 27 项城市单项 + 5 项连续道路 + 3 项 VLA 多模态
+python main.py --mode logistics   # 多车协同（港口迷雾）
+
+# 5. 一键生成干净匿名交付包（输出 submission/frozen/code/ 与 code_deliverable.zip）并做合规扫描
+python scripts/build_deliverable.py
+python scripts/check_isolation_and_anonymity.py --root . --scan-submission submission/frozen/code
 ```
 
 ## 4. 核心文档索引

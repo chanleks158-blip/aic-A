@@ -22,9 +22,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# 3. 运行产物与提交构建包（按需封存备份，不混入源码主干）
+# 3. 运行产物、本地满分证据归档与提交构建包（按需封存备份，不混入源码主干）
 experiments/runs/*
 !experiments/runs/.gitkeep
+final/
 submission/candidate/*
 !submission/candidate/.gitkeep
 submission/frozen/*

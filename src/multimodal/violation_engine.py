@@ -112,6 +112,11 @@ _CATEGORY_KEYWORDS = ("三轮车", "摩托车", "自行车", "电动车", "卡�
 def parse_functional_zone_rule(rule_id: str, rule_text: str) -> FunctionalZoneRule:
     """解析附件三 P33 功能区入口规则说明文本（支持肯定白名单与否定黑名单）。"""
     text = rule_text.strip()
+    # 兼容仿真远距/反光牌面常见 OCR 形近错字，不改变真实规则语义。
+    text = re.sub(r"不[充元免九光]许", "不允许", text)
+    text = re.sub(r"仅[充元免九光]许", "仅允许", text)
+    text = re.sub(r"小?[桥折辆]车", "小轿车", text)
+    text = re.sub(r"[床泰楼期]止", "禁止", text)
     is_allow_only = any(kw in text for kw in ("仅允许", "只允许", "仅限", "只限", "限于"))
     is_forbid = any(kw in text for kw in ("不得", "禁止", "严禁", "不允许", "不可", "禁停"))
 

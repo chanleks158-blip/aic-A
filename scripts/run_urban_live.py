@@ -9,8 +9,8 @@
 4. 依据 `QA.pdf` Q12，采用单一统一算法入口，按 `sub_scene_name`、道路拓扑、障碍物与信号灯在线自适应。
 
 用法：
-  Set-Location E:\\反重力\\Team_A
-  .\\.venv\\Scripts\\python.exe scripts\\run_urban_live.py
+  python main.py
+  # 或直接运行：python scripts/run_urban_live.py
 （先运行脚本等待握手，再到《元动力客户端》点击对应场景的【启动场景】！）
 """
 

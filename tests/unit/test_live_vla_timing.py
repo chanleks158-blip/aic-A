@@ -87,3 +87,106 @@ def test_inspection_orbit_has_a_single_deadline_submission(tmp_path, monkeypatch
     monkeypatch.setattr(run_vla_live,"inspection_points",lambda *args:[(30+i,0) for i in range(50)])
     run_vla_live.run_session(api,NS(vla_extension=task),engine=object())
     assert submissions==[190.0]
+
+
+def test_rule_parser_recovers_ocr_lookalikes_and_sibling_prefix():
+    import numpy as np
+    from src.perception.live_sticker_observations import LiveStickerObservations
+
+    zone = NS(id="fn-zone", type=NS(value=2), pos_x=0, pos_y=0, ori_z=0, width=50, length=50)
+    tracker = LiveStickerObservations([zone])
+    camera = NS(position=NS(x=0, y=0, z=1.9), orientation=NS(ori_x=0, ori_y=0, ori_z=0),
+                intrinsic_matrix=[70, 0, 80, 0, 70, 60, 0, 0, 1], image_width=160, image_height=120)
+    frames = {"front": np.zeros((120, 160, 3), dtype=np.uint8)}
+    tracker.observe([("front", [("R02禁止三轮车", 0.96, (20, 20, 120, 35)),
+                                ("01不充许蓝色小桥车", 0.92, (20, 36, 120, 50))])],
+                    {"front": camera}, (30, -4, 3.14), frames)
+    assert set(tracker.rules.keys()) == {"R01", "R02"}
+    assert tracker.rules["R01"].target_values == {"蓝色"}
+    assert "轿车" in tracker.rules["R01"].required_categories
+    assert tracker.rules["R02"].target_values == {"三轮车"}
+
+
+def test_functional_zone_route_passes_entrance_board_straight_first():
+    zone = NS(id="fn-zone", type=RegionType.FUNCTION_ZONE, pos_x=0, pos_y=0, ori_z=0, width=50, length=50)
+    pts = run_vla_live.inspection_points([zone], (34.6, -4.05))
+    # 第一个路点正对入口规则牌沿起始车道直穿进入，保证读取正面规则牌。
+    assert abs(pts[0][1] - (-4.05)) < 0.2
+    assert 10.0 <= pts[0][0] <= 20.0
+    assert len(pts) >= 7
+
+
+def test_normal_parking_interpolates_occluded_divider_for_straddling_car():
+    from src.perception.live_sticker_observations import LiveStickerObservations
+
+    normal = NS(id="p0", type=RegionType.NORMAL_PARKING, pos_x=26.2, pos_y=0.0, ori_z=0.0, length=30.0, width=6.0)
+    restricted = NS(id="p1", type=RegionType.RESTRICTED_PARKING, pos_x=26.2, pos_y=21.9, ori_z=0.0, length=30.0, width=30.0)
+    tracker = LiveStickerObservations([normal, restricted])
+    # 车位宽 3m（隔线在 -15,-12,-9,-6,-3,0,3...），假设 -6 隔线被跨线车遮挡未直接观测到。
+    for off in (-15.0, -12.0, -9.0, -3.0, 0.0, 3.0):
+        tracker.dividers["p0"].append([off, [(10.0, 5.0), (20.0, -7.0)]])
+    # B-01 正好骑在被遮挡的 -6.0 隔线上（x = 26.2 - 6.0 = 20.2）；B-02 规范停在 (-12,-9) 中心（x = 15.7）。
+    for tag, gx in (("B-01", 20.2), ("B-02", 15.7)):
+        tr = tracker.tracks[tag]
+        tr.ground_points = [(gx, 0.0), (gx + 0.05, 0.05)]
+        tr.colors = ["红色", "红色"]
+        tr.categories = ["轿车", "轿车"]
+        tr.hatched_ground = [False, False]
+    parked, _ = tracker.reports()
+    assert "B-01" in parked
+    assert "B-02" not in parked
+
+
+def test_forbidden_parking_filters_low_confidence_prefix_duplicate():
+    from src.perception.live_sticker_observations import LiveStickerObservations
+
+    zone = NS(id="restricted", type=RegionType.RESTRICTED_PARKING,
+              pos_x=0.0, pos_y=0.0, ori_z=0.0, width=30.0, length=30.0)
+    tracker = LiveStickerObservations([zone])
+    confirmed = tracker.tracks["T-12"]
+    confirmed.rays = [(0.0, 10.0, -1.5), (0.3, 10.1, -1.6)]
+    confirmed.ground_points = [(0.0, 0.0), (0.1, 0.2)]
+    confirmed.hatched_ground = [True, True]
+    confirmed.confidences = [0.93, 0.87]
+    uncertain = tracker.tracks["IT-12"]
+    uncertain.rays = [(0.0, 10.0, -1.2)]
+    uncertain.ground_points = [(3.0, 0.1)]
+    uncertain.hatched_ground = [True]
+    uncertain.confidences = [0.76]
+    assert tracker.reports()[0] == ["T-12"]
+
+
+def test_parking_strip_edge_requires_agreement_when_seen_from_one_side():
+    from src.perception.live_sticker_observations import LiveStickerObservations
+
+    zone = NS(id="normal", type=RegionType.NORMAL_PARKING,
+              pos_x=0.0, pos_y=0.0, ori_z=0.0, width=6.0, length=30.0)
+    tracker = LiveStickerObservations([zone])
+    track = tracker.tracks["T-17"]
+    track.ground_points = [(-15.9, -0.8), (-14.8, 1.2), (-14.05, 1.0)]
+    track.hatched_ground = [False] * 3
+    assert tracker.reports()[0] == []
+    track.ground_points = [(-16.2, -0.8), (-16.1, 0.2), (-16.4, 1.0)]
+    assert tracker.reports()[0] == ["T-17"]
+
+
+def test_function_zone_canopy_suffix_requires_a_visually_confirmed_format():
+    from src.multimodal.violation_engine import parse_functional_zone_rule
+    from src.perception.live_sticker_observations import LiveStickerObservations
+
+    zone = NS(id="zone", type=RegionType.FUNCTION_ZONE,
+              pos_x=0.0, pos_y=0.0, ori_z=0.0, width=50.0, length=50.0)
+    tracker = LiveStickerObservations([zone])
+    tracker.rules["R17"] = parse_functional_zone_rule("R17", "禁止三轮车")
+    tracker.rule_regions["R17"] = zone.id
+    candidate = tracker.canopy_suffixes["38"]
+    candidate.ground_points = [(3.1, 4.0)]
+    candidate.categories = ["三轮车"]
+    candidate.confidences = [0.93]
+    tracker.tracks["Q-19"].confidences = [0.90]
+    assert tracker.reports()[1] == {"R17": []}
+    tracker.tracks["Q-24"].confidences = [0.88]
+    assert tracker.reports()[1] == {"R17": ["Q-38"]}
+    tracker.tracks["S-49"].confidences = [0.92]
+    tracker.tracks["S-66"].confidences = [0.89]
+    assert tracker.reports()[1] == {"R17": []}

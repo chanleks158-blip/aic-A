@@ -127,3 +127,30 @@ def test_real_metacar_multiagent_import_and_task_state_sync() -> None:
     mock_task_state.intersection_owner = ""
     updated = LiveMultiAgentBridge.sync_platform_feedback_from_task_state(mock_task_state, fb)
     assert updated.junction_auth_granted_to is None
+
+
+def test_port_route_excludes_closed_lane_when_road_has_no_closure_id():
+    from scripts.run_logistics_live import route
+    from src.logistics.topology import LogisticsVehicleRole, PortEdge, PortNode, PortRoadNetwork
+
+    a, b = "road/lane_open/0", "road/lane_closed/0"
+    network = PortRoadNetwork([PortNode(a, 0, 0), PortNode(b, 9, 0)],
+                              [PortEdge("connector", a, b, 9, "road", bidirectional=False)])
+    assert route(network, (0, 0), (9, 0), LogisticsVehicleRole.TRUCK, set(), False)
+    assert not route(network, (0, 0), (9, 0), LogisticsVehicleRole.TRUCK, {"lane_closed"}, False)
+
+
+def test_port_clearance_accounts_for_grounded_signpost_and_allows_overhead_beam():
+    from types import SimpleNamespace as NS
+    from scripts.run_logistics_live import static_clearances
+    from src.logistics.topology import PortEdge, PortNode, PortRoadNetwork
+
+    edge = PortEdge("lane", "a", "b", 4, "road")
+    network = PortRoadNetwork([PortNode("a", 0, 0), PortNode("b", 4, 0)], [edge])
+    post = NS(category="sign_post", position=NS(x=2, y=1, z=1), orientation_degrees=NS(z=0),
+              length_m=0.2, width_m=0.2, height_m=2)
+    beam = NS(category="landmark", position=NS(x=2, y=0, z=5), orientation_degrees=NS(z=0),
+              length_m=1, width_m=4, height_m=0.3)
+    hardware = static_clearances(network, [post, beam])
+    assert len(hardware) == 1
+    assert 1.7 < edge.min_clear_width_m < 1.9

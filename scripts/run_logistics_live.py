@@ -60,7 +60,8 @@ def static_clearances(network, objects):
     """用官方公布的静态物体外廓评估车道中心线的通行余量。"""
     shapes=[]
     for obj in objects:
-        if obj.category not in {"construction_barrier","warehouse","storage_tank","container","building","solid_obstacle","bollard","lamp_post"}:
+        # 公开静态物体包括固定立柱和任务终端。高于车顶的门梁不占用车道。
+        if min(obj.length_m, obj.width_m, obj.height_m) <= 0 or obj.position.z - obj.height_m / 2 > 2.5:
             continue
         heading=-math.radians(obj.orientation_degrees.z)
         shapes.append((obj.position.x,obj.position.y,math.cos(heading),math.sin(heading),
@@ -115,6 +116,8 @@ def forward_clearance(xy, yaw, steering, vehicle, shapes, distance, *, reverse=F
 
 
 def get_xy(obj):
+    if obj.position is not None and getattr(obj, "information_level_index", 3) >= 3:
+        return obj.position.x, obj.position.y
     area=obj.uncertainty_region
     if area and area.shape.lower()=="rectangle" and area.minimum and area.maximum:
         return ((area.minimum.x+area.maximum.x)/2,(area.minimum.y+area.maximum.y)/2)
@@ -194,7 +197,9 @@ def route(network,xy,target,role,blocked,allow_cross):
     if not network.nodes:
         return []
     for edge in network.edges.values():
-        if edge.road_name in blocked:
+        from_lane = edge.u.rsplit("/", 2)[-2] if "/" in edge.u else ""
+        to_lane = edge.v.rsplit("/", 2)[-2] if "/" in edge.v else ""
+        if edge.road_name in blocked or from_lane in blocked or to_lane in blocked:
             network.mark_edge_closed(edge.edge_id)
     keys,_,_=network.shortest_path(nearest(network,xy),nearest(network,target),role,
                                    forbid_closed_zone=True,allow_central_mutex=allow_cross)
@@ -216,33 +221,36 @@ def route(network,xy,target,role,blocked,allow_cross):
     return resample_polyline([xy]+[(network.nodes[k].x,network.nodes[k].y) for k in keys]+[target])
 
 
-def choose_survey_target(vid,xy,other_positions,points,explored,goals,network,role,blocked,priority=()):
-    """按可达路线、待观察道路数量和另一巡检车的位置分配视点。"""
-    current=goals.get(vid)
-    if current is not None and current not in explored:
+def choose_survey_target(vid, xy, other_positions, points, explored, goals, network, role,
+                         blocked, priority=(), excluded=()):
+    """将可通行的主路观测位分给两辆巡检车，记录各车走不通的候选点。"""
+    current = goals.get(vid)
+    if current is not None and current not in explored and current not in excluded and (
+            not priority or current in priority):
         return points[current]
-    available=[i for i in range(len(points)) if i not in explored and i not in goals.values()]
-    if not available:
-        return None
+    goals.pop(vid, None)
+    available = [i for i in range(len(points))
+                 if i not in explored and i not in goals.values() and i not in excluded]
     def cost(index):
-        point=points[index]
-        overlap=max((max(0,36-math.dist(point,other)) for other in other_positions),default=0)
-        return math.dist(xy,point)+overlap+(45 if priority and index not in priority else 0)
-    shortlist=sorted(available,key=cost)[:12]
-    options=[]
-    for index in shortlist:
-        path=route(network,xy,points[index],role,blocked,False)
-        if not path:
-            continue
-        gain=sum(math.dist(points[index],points[k])<=25 for k in available)
-        options.append((path[-1].s_m/max(1,math.sqrt(gain))+cost(index)*0.35,index))
-        if len(options)>=4:
-            break
-    if not options:
-        return None
-    index=min(options)[1]
-    goals[vid]=index
-    return points[index]
+        point = points[index]
+        overlap = max((max(0, 45 - math.dist(point, other)) for other in other_positions), default=0)
+        return math.dist(xy, point) + overlap
+    preferred = [index for index in available if index in priority]
+    for candidates in (preferred, available) if preferred else (available,):
+        options = []
+        for index in sorted(candidates, key=cost)[:16]:
+            path = route(network, xy, points[index], role, blocked, False)
+            if not path:
+                continue
+            gain = sum(math.dist(points[index], points[k]) <= 25 for k in candidates)
+            options.append((path[-1].s_m / math.sqrt(max(1, gain)) + cost(index) * 0.4, index))
+            if len(options) >= 4:
+                break
+        if options:
+            index = min(options)[1]
+            goals[vid] = index
+            return points[index]
+    return None
 
 
 def roadside_views(network):
@@ -282,7 +290,7 @@ def roadblock_scan_point(views, location, observer, hardware, network, role, blo
     for point,heading in views:
         dx,dy=location[0]-point[0],location[1]-point[1]
         distance=math.hypot(dx,dy)
-        if not 6.5<=distance<=9.1 or dx*math.cos(heading)+dy*math.sin(heading)<0.65*distance:
+        if not 6.5<=distance<=8.7 or dx*math.cos(heading)+dy*math.sin(heading)<0.65*distance:
             continue
         if obstructed_view(point,location,hardware):
             continue
@@ -343,23 +351,28 @@ def run():
         scan_point=None
         scan_location=None
         seen_cross=None
-        sweep_goals={}
-        sweep_points=[]
-        main_points=set()
-        def main_road(road):
-            return any(part in {"main","inspection"} for part in road.id.lower().split("_"))
-        for road in sorted(static.roads,key=main_road,reverse=True):
-            for lane in road.lanes:
-                if len(lane.path_points)<2:
-                    continue
-                first,last=lane.path_points[0],lane.path_points[-1]
-                midpoint=((first.x+last.x)/2,(first.y+last.y)/2)
-                if all(math.dist(midpoint,p)>18 for p in sweep_points):
-                    if main_road(road):
-                        main_points.add(len(sweep_points))
-                    sweep_points.append(midpoint)
-        explored=set()
+        sweep_goals = {}
+        sweep_failures = {}
+        sweep_progress = {}
+        sweep_points = []
+        main_points = set()
+        for edge in sorted(network.edges.values(), key=lambda edge: "_main_" not in edge.road_name.lower()):
+            if edge.u.rsplit("/", 1)[0] != edge.v.rsplit("/", 1)[0]:
+                continue
+            if edge.min_clear_width_m < network.vehicle_widths.get(LogisticsVehicleRole.SIGNAL_CAR, 0) + 0.65:
+                continue
+            a, b = network.nodes[edge.u], network.nodes[edge.v]
+            midpoint = ((a.x + b.x) / 2, (a.y + b.y) / 2)
+            is_main = "_main_" in edge.road_name.lower()
+            spacing = 16 if is_main else 23
+            if any(math.dist(midpoint, point) < spacing for point in sweep_points):
+                continue
+            if is_main:
+                main_points.add(len(sweep_points))
+            sweep_points.append(midpoint)
+        explored = set()
         active_scan=False
+        looking_for_intersection = False
         blocked_contacts={}
         controllers = {
             v.vehicle_id: StanleyController(LateralParams(
@@ -403,7 +416,8 @@ def run():
                 cross=next((s for s in objects if "intersection" in s.object_type.lower()),None)
                 berths=sorted((s for s in objects if any(tag in s.object_type.lower() for tag in ("destination","berth","parking"))),key=lambda s:s.object_id)
                 scanned=bool(block and (block.road_ids or block.state.lower() in ("blocked","scanned","completed")))
-                blocked=set(bridge.extract_blocked_roads_from_task_state(state)["road_ids"])
+                blocked_info = bridge.extract_blocked_roads_from_task_state(state)
+                blocked = set(blocked_info["road_ids"]) | set(blocked_info["lane_ids"])
                 states=api.get_vehicle_states()
                 progress=(state.phase,state.verified_signal_count,state.unlocked_destination_count)
                 if previous_phase!=progress or any(v.vehicle_id not in last_positions or
@@ -417,7 +431,16 @@ def run():
                 if state.roadblock_active and not active_scan:
                     explored.clear()
                     sweep_goals.clear()
+                    sweep_failures.clear()
+                    sweep_progress.clear()
                     active_scan=True
+                if scanned and cross is None and seen_cross is None and not looking_for_intersection:
+                    explored.clear()
+                    sweep_goals.clear()
+                    sweep_failures.clear()
+                    sweep_progress.clear()
+                    looking_for_intersection = True
+                    print("[路口巡检] 已扫描封路，从可通行主路查找查验口", flush=True)
                 if sweep_points:
                     for scout in states:
                         if scout.vehicle_id not in signal_ids:
@@ -507,12 +530,24 @@ def run():
                     cross=cross or seen_cross
                     cx=get_xy(cross) if cross else None
                     if role==LogisticsVehicleRole.SIGNAL_CAR:
+                        excluded_points = sweep_failures.setdefault(vid, set())
+                        survey_index = sweep_goals.get(vid)
+                        if survey_index is not None:
+                            survey_distance = math.dist(xy, sweep_points[survey_index])
+                            last_index, nearest_distance, changed = sweep_progress.get(vid, (-1, math.inf, now))
+                            if survey_index != last_index or survey_distance < nearest_distance - 1.5:
+                                sweep_progress[vid] = (survey_index, survey_distance, now)
+                            elif now - changed > 18:
+                                excluded_points.add(survey_index)
+                                sweep_goals.pop(vid, None)
+                                sweep_progress.pop(vid, None)
+                                print(f"[巡检重选] {vid} 连续 18 秒未接近观测点，改走另一条可达道路", flush=True)
                         if key_obj and state.verified_signal_count<state.total_signal_count:
                             if survey_leader==vid:
                                 target=get_xy(key_obj)
                             else:
                                 others=[(v.pose.pos_x,v.pose.pos_y) for v in states if v.vehicle_id in signal_ids and v.vehicle_id!=vid]
-                                target=choose_survey_target(vid,xy,others,sweep_points,explored,sweep_goals,network,role,blocked)
+                                target=choose_survey_target(vid,xy,others,sweep_points,explored,sweep_goals,network,role,blocked,main_points,excluded_points)
                         elif state.roadblock_active and not scanned:
                             if seen_block and block_location:
                                 if block_detective is None:
@@ -530,10 +565,16 @@ def run():
                                     others=[(v.pose.pos_x,v.pose.pos_y) for v in states
                                             if v.vehicle_id in signal_ids and v.vehicle_id!=vid]
                                     target=choose_survey_target(vid,xy,others,sweep_points,explored,sweep_goals,
-                                                                network,role,blocked,main_points)
+                                                                network,role,blocked,main_points,excluded_points)
                             else:
                                 others=[(v.pose.pos_x,v.pose.pos_y) for v in states if v.vehicle_id in signal_ids and v.vehicle_id!=vid]
-                                target=choose_survey_target(vid,xy,others,sweep_points,explored,sweep_goals,network,role,blocked,main_points)
+                                target=choose_survey_target(vid,xy,others,sweep_points,explored,sweep_goals,network,role,blocked,main_points,excluded_points)
+                        elif scanned and cx is None:
+                            others = [(v.pose.pos_x, v.pose.pos_y) for v in states
+                                      if v.vehicle_id in signal_ids and v.vehicle_id != vid]
+                            target = choose_survey_target(vid, xy, others, sweep_points, explored,
+                                                          sweep_goals, network, role, blocked,
+                                                          main_points, excluded_points)
                         elif berths:
                             unresolved=[s for s in berths if s.information_level_index<3 and get_xy(s)]
                             if unresolved:
@@ -617,7 +658,7 @@ def run():
                             observation_goals.pop(pair,None)
                             view_arrivals.pop(pair,None)
                         if not path and vid in sweep_goals:
-                            explored.add(sweep_goals.pop(vid))
+                            sweep_failures.setdefault(vid, set()).add(sweep_goals.pop(vid))
                         if path:
                             # [Student-Design-Point] 按前轴到官方车道中心的偏差回正，
                             # 以路径弧长预判弯道；在回环交叉处保持当前行驶段。
@@ -637,8 +678,8 @@ def run():
                             error = goal_v - predicted
                             controls = VehicleControlCmd(
                                 gear=GearMode.DRIVE, steering=steering,
-                                throttle=min(0.14, max(0.0, 0.12 * error)),
-                                brake=min(0.18, max(0.0, -0.09 * error)),
+                                throttle=min(0.085, max(0.0, 0.085 * error)) if acceleration < 3.5 else 0.0,
+                                brake=min(0.11, max(0.0, -0.070 * error)) if acceleration > -3.5 else 0.0,
                             )
                     if role==LogisticsVehicleRole.TRUCK and cx and state.intersection_owner!=vid and math.dist(xy,cx)<8.2:
                         controls=VehicleControlCmd(gear=GearMode.PARKING,brake=0.4)
@@ -651,7 +692,7 @@ def run():
                             if 0<ahead<separation+1.1+speed*0.65 and abs(left)<2.3:
                                 controls=VehicleControlCmd(gear=GearMode.DRIVE,brake=0.20)
                                 break
-                    if projection is not None and role==LogisticsVehicleRole.SIGNAL_CAR and (controls.throttle>0 or speed>0.1):
+                    if projection is not None and (controls.throttle > 0 or speed > 0.1):
                         horizon=max(1.6,0.45*speed+speed*speed/3.8)
                         steering=controls.steering
                         room=forward_clearance(xy,yaw,steering,vehicles[vid],hardware,horizon)
@@ -698,12 +739,14 @@ def run():
                             turn_bias[vid]=-0.3*controls.steering
                             keys.pop(vid,None)
                             if vid in sweep_goals:
-                                explored.add(sweep_goals.pop(vid))
+                                sweep_failures.setdefault(vid, set()).add(sweep_goals.pop(vid))
                             print(f"[局部避让] {vid} 前方受阻，检查后方空间并重新选路",flush=True)
                         stuck_since.pop(vid,None)
                     if now<backing_until.get(vid,0):
-                        controls=VehicleControlCmd(gear=GearMode.REVERSE,throttle=0.08 if speed<1.0 else 0,
-                                                   brake=0.06 if speed>1.2 else 0,steering=turn_bias.get(vid,0))
+                        controls=VehicleControlCmd(gear=GearMode.REVERSE,throttle=0.055 if speed<0.85 else 0,
+                                                   brake=0.06 if speed>1.15 else 0,steering=turn_bias.get(vid,0))
+                    if controls.gear == GearMode.PARKING and speed > 0.12:
+                        controls=VehicleControlCmd(gear=GearMode.DRIVE,brake=0.08 if acceleration > -3.5 else 0.03)
                     cmds[vid]=controls
                 bridge.send_batch_controls(cmds)
                 events=api.get_events(sequence)
