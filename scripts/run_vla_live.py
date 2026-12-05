@@ -768,6 +768,7 @@ def _dynamic_perimeter_patrol(regions, origin, functional_survey):
         if reg is None:
             return []
         yaw = -math.radians(reg.ori_z)
+        # 保持 +0.6m 宽 FOV 最佳识字距，同时跳过紧贴入口立杆的中点直奔外角，兼顾识字清晰度与通关耗时。
         hx = reg.length / 2.0 + 0.6
         hy = reg.width / 2.0 + 0.6
         ring_local = [
@@ -779,10 +780,9 @@ def _dynamic_perimeter_patrol(regions, origin, functional_survey):
              reg.pos_y + u * math.sin(yaw) + v * math.cos(yaw))
             for u, v in ring_local
         ]
-        start_idx = min(range(len(ring_world)), key=lambda i: math.dist(origin, ring_world[i]))
-        ordered = ring_world[start_idx:] + ring_world[:start_idx]
-        ordered.append(ordered[0])
-        return ordered
+        nearest_idx = min(range(len(ring_world)), key=lambda i: math.dist(origin, ring_world[i]))
+        start_idx = (nearest_idx + 1) % len(ring_world)
+        return ring_world[start_idx:] + ring_world[:nearest_idx + 1]
 
     allowed = [r for r in regions if r.type.value == 0]
     restricted = [r for r in regions if r.type.value == 1]
@@ -791,15 +791,17 @@ def _dynamic_perimeter_patrol(regions, origin, functional_survey):
         yaw = -math.radians(b.ori_z)
         _, v_a = world_to_vehicle_frame(b.pos_x, b.pos_y, yaw, a.pos_x, a.pos_y)
         open_sign = -math.copysign(1.0, v_a or -1.0)  # 指向远离正常区的禁停区外侧（北侧）
-        hx = b.length / 2.0 + 0.8
-        hy = b.width / 2.0 + 0.8
+        # 贴着禁停区边界内缘 -0.4m（远离中间循环车流的同时将宽 FOV 侧视距缩短至 5.8~7.8m，直接扫清两侧违停车辆）。
+        hx = max(4.0, b.length / 2.0 - 0.4)
+        hy = b.width / 2.0 + 0.6
         u_orig, _ = world_to_vehicle_frame(b.pos_x, b.pos_y, yaw, *origin)
         near_x = hx if u_orig >= 0.0 else -hx
         far_x = -near_x
         south_y = -open_sign * (b.width / 2.0 - 1.2)
         north_y = open_sign * hy
+        # 去掉紧贴入口角的近点 (near_x, south_y) 省下 ~40s，先零冲突扫全四边再留足时间定向补巡。
         local = [
-            (near_x, south_y), (near_x, 0.0), (near_x, north_y),
+            (near_x, 0.0), (near_x, north_y),
             (0.0, north_y), (far_x, north_y),
             (far_x, 0.0), (far_x, south_y),
         ]
@@ -1165,9 +1167,9 @@ def run_session(api, static, engine=None):
                 physically_snagged = (target is not None and viewing_until is None and not dynamic_yield
                                       and elapsed - physical_move_t > 6.5 and v < 0.12)
                 stationary_block = (target and elapsed - last_movement > 7 and viewing_until is None and not dynamic_yield and not active_evade) or physically_snagged
-                # 车心距 6.8m 约等于前后保险杠净距 2.1m，留足轻刹无碰余量；近距定距补拍最后低速停靠段适度放宽至 5.2m 避免未取图先退让。
-                in_viewpoint_stop = functional_survey and paused_target is not None and v < 1.2 and target is not None and math.dist((x, y), target) < 3.6
-                retreat_margin = 5.2 if in_viewpoint_stop else (6.65 + 0.28 * v * v if functional_survey else 6.8)
+                # 车心距 6.8m 约等于前后保险杠净距 2.1m，留足轻刹无碰余量；近距定距补拍最后低速停靠/驻停取图段放宽至 4.5m/5.2m，避免 5.4m 补拍点未取图先退让。
+                in_viewpoint_stop = (functional_survey or parking_viewpoint) and paused_target is not None and v < 1.3 and target is not None and math.dist((x, y), target) < 4.5
+                retreat_margin = (4.5 if (parking_viewpoint or viewing_until is not None) else 5.2) if (in_viewpoint_stop or viewing_until is not None) else (6.65 + 0.28 * v * v if functional_survey else 6.8)
                 imminent = (not dynamic_yield) and (not active_evade) and effective_front and effective_front[0] < retreat_margin
                 skip_wait = 10.5 if (not rear_clear and front_body is not None and 3.0 < front_body[0] < 6.8) else 5.0
                 if (retreat is None and finished_survey is None and elapsed >= recovery_wait and target
@@ -1325,7 +1327,8 @@ def run_session(api, static, engine=None):
                     movement_anchor = (x,y)
                     last_movement = elapsed
                     physical_move_t = elapsed
-                if paused_target is not None and target and (viewing_until is not None or remaining < 1.15):
+                viewpoint_close = parking_viewpoint and front_body is not None and front_body[0] < 6.8 and remaining < 4.5
+                if paused_target is not None and target and (viewing_until is not None or remaining < 1.15 or viewpoint_close):
                     if viewing_until is None:
                         viewing_until=elapsed+5.5
                     if waiting_for_image is None and v<0.10:
@@ -1432,9 +1435,10 @@ def run_session(api, static, engine=None):
                             ]
                             identified = [track.locate() or track.ground_points[-1]
                                           for track in inspector.tracks.values() if track.ground_points]
+                            min_sup_obs = 75 if (wide_parking_survey and seen_moving_traffic) else 18
                             bodies = []
                             for b_raw in sorted(inspector.parked_bodies, key=lambda b: b.observations, reverse=True):
-                                if b_raw.observations < 18:
+                                if b_raw.observations < min_sup_obs:
                                     continue
                                 if any(math.hypot(b_raw.pos_x - b2.pos_x, b_raw.pos_y - b2.pos_y) < 5.0 for b2 in bodies):
                                     continue
@@ -1442,13 +1446,15 @@ def run_session(api, static, engine=None):
                             standoff = 5.4 if scene_cam_fx < 150.0 else 6.8
                             clear_min = 3.5 if scene_cam_fx < 150.0 else 4.0
                             max_sup_dist = 65.0 if wide_parking_survey else 42.0
+                            r_main = next((r for r in regions if r.type.value == 1), None)
                             for body in bodies:
                                 center = (body.pos_x, body.pos_y)
-                                if body.inspection_attempts or any(math.dist(center, point) < 4.8 for point in identified):
+                                max_pk_att = 2 if (wide_parking_survey and seen_moving_traffic) else 1
+                                if body.inspection_attempts >= max_pk_att or any(math.dist(center, point) < 4.8 for point in identified):
                                     continue
                                 if not any(point_in_convex_polygon(*center, poly) for poly in restricted_polys):
                                     continue
-                                # 优先停在未识别车身正南/正北（及动态车流下的正东/正西外侧）正对车门与顶牌，宽 FOV 相机适当拉近补拍距离并保留防撞净距。
+                                # 优先停在未识别车身正南/正北（动态车流下优先停在靠外缘一侧避开内部循环车道），宽 FOV 相机适当拉近补拍距离并保留防撞净距。
                                 ref_yaw = -math.radians(regions[0].ori_z) if regions else 0.0
                                 nx, ny = -math.sin(ref_yaw), math.cos(ref_yaw)
                                 ux, uy = math.cos(ref_yaw), math.sin(ref_yaw)
@@ -1470,7 +1476,11 @@ def run_session(api, static, engine=None):
                                         continue
                                     if any(math.dist(view_point, (other.pos_x, other.pos_y)) < clear_min for other in bodies):
                                         continue
-                                    supplemental.append((distance, body, view_point))
+                                    # 动态车流场景下偏好靠禁停区外缘的观察点（远离中央车流）以及更高目击次数的实车目标。
+                                    outer_bonus = 0.0
+                                    if wide_parking_survey and seen_moving_traffic and r_main is not None:
+                                        outer_bonus = -0.35 * math.hypot(view_x - r_main.pos_x, view_y - r_main.pos_y)
+                                    supplemental.append((distance + outer_bonus, body, view_point))
                         if supplemental:
                             _, body, target = min(supplemental, key=lambda item: item[0])
                             if wide_parking_survey or functional_survey:
@@ -1635,11 +1645,12 @@ def run_session(api, static, engine=None):
                         retreat = (x, y, elapsed)
                         print("[巡检脱困] 局部路径受阻，先转向短距退让再重规划", flush=True)
                     elif paused_target is not None:
-                        target, paused_target = (None if parking_viewpoint else paused_target), None
-                        parking_viewpoint = False
-                        viewing_until = None
-                        next_inspection = elapsed + 6
-                        current_path = []
+                        if elapsed - approach_started > 4.0:
+                            target, paused_target = (None if parking_viewpoint else paused_target), None
+                            parking_viewpoint = False
+                            viewing_until = None
+                            next_inspection = elapsed + 6
+                            current_path = []
                     elif patrol:
                         target = patrol.pop(0)
                         current_path = []

@@ -692,6 +692,45 @@ class LiveStickerObservations:
                         len(track.rays) >= 2 or max(track.confidences, default=0.0) >= 0.92):
                     format_support[(prefix, len(tail))].add(tail)
         confirmed_formats = [fmt for fmt, tags in format_support.items() if len(tags) >= 2]
+        # 停车巡检跨车误读清洗：若某标签在同一帧被误读到另一强确认车身（>=2 视点且距离 <3.2m），
+        # 剔除该孤立误读点，避免两处相距 >10m 的点拉偏平均值导致真实禁停区违停车被丢弃。
+        if restricted and not any(r.type.value == 2 for r in self.regions):
+            strong_anchors = []
+            for t_tag, tr in tracks.items():
+                if len(tr.rays) >= 2:
+                    pt_a = tr.locate()
+                    if pt_a is None and tr.ground_points:
+                        cl = np.array(tr.ground_points)
+                        md = np.median(cl, axis=0)
+                        if np.median(np.linalg.norm(cl - md, axis=1)) < 2.5:
+                            pt_a = tuple(float(v) for v in md)
+                    if pt_a is not None:
+                        strong_anchors.append((t_tag, pt_a, len(tr.rays)))
+            for t_tag, tr in list(tracks.items()):
+                if len(tr.ground_points) < 2 or tr.locate() is not None:
+                    continue
+                if max(math.dist(p, q) for p in tr.ground_points for q in tr.ground_points) < 10.0:
+                    continue
+                cleaned_pts = []
+                cleaned_hatched = []
+                for idx_pt, gp in enumerate(tr.ground_points):
+                    near_strong = any(
+                        o_tag != t_tag and o_rays >= 2 and math.dist(gp, o_pt) < 3.2
+                        for o_tag, o_pt, o_rays in strong_anchors
+                    )
+                    if not near_strong:
+                        cleaned_pts.append(gp)
+                        if idx_pt < len(tr.hatched_ground):
+                            cleaned_hatched.append(tr.hatched_ground[idx_pt])
+                if cleaned_pts and len(cleaned_pts) < len(tr.ground_points):
+                    tr_copy = type(tr)()
+                    tr_copy.rays = list(tr.rays)
+                    tr_copy.ground_points = cleaned_pts
+                    tr_copy.hatched_ground = cleaned_hatched
+                    tr_copy.colors = list(tr.colors)
+                    tr_copy.categories = list(tr.categories)
+                    tr_copy.confidences = list(tr.confidences)
+                    tracks[t_tag] = tr_copy
         for tag, track in tracks.items():
             prefix, tail = tag.rsplit("-", 1)
             if len(confirmed_formats) == 1 and (prefix, len(tail)) != confirmed_formats[0]:
@@ -798,23 +837,36 @@ class LiveStickerObservations:
                             area = min(normal_areas, key=lambda r: math.dist(point, (r.pos_x, r.pos_y)))
                             heading = -math.radians(area.ori_z)
                             slots = normal
+                            dx, dy = point[0] - area.pos_x, point[1] - area.pos_y
+                            along = dx * math.cos(heading) + dy * math.sin(heading)
                             marks = sorted(offset for offset, views in self.dividers[area.id] if len(views) >= 2)
                             # 若车辆正压在某条车位隔线上会遮挡该白线，按已观测车位周期补全被遮挡隔线。
+                            # 优先对齐区域全长整数车位网格（消除跨十余车位累计漂移导致的端头合法车误报）；不吻合时以距当前车最近的实测隔线为锚点。
                             spacings = [hi - lo for lo, hi in zip(marks, marks[1:]) if 2.0 <= hi - lo <= 4.3]
                             if spacings:
                                 pitch = float(np.median(spacings))
-                                anchor = marks[0]
-                                full_marks = []
-                                k_min = math.ceil((-area.length / 2 - anchor) / pitch)
-                                k_max = math.floor((area.length / 2 - anchor) / pitch)
-                                for kk in range(k_min, k_max + 1):
-                                    pos = anchor + kk * pitch
-                                    if abs(pos) <= area.length / 2 + 0.15:
-                                        full_marks.append(pos)
-                                if len(full_marks) >= 2:
-                                    marks = full_marks
-                            dx, dy = point[0] - area.pos_x, point[1] - area.pos_y
-                            along = dx * math.cos(heading) + dy * math.sin(heading)
+                                snapped = False
+                                n_slots = max(1, int(round(area.length / pitch)))
+                                exact_pitch = area.length / n_slots
+                                if 2.0 <= exact_pitch <= 4.3 and abs(exact_pitch - pitch) <= 0.16:
+                                    residuals = [
+                                        abs(((m + area.length / 2.0) / exact_pitch) - round((m + area.length / 2.0) / exact_pitch)) * exact_pitch
+                                        for m in marks
+                                    ]
+                                    if float(np.median(residuals)) <= 0.22:
+                                        marks = [-area.length / 2.0 + kk * exact_pitch for kk in range(n_slots + 1)]
+                                        snapped = True
+                                if not snapped:
+                                    anchor = min(marks, key=lambda m: abs(m - along))
+                                    full_marks = []
+                                    k_min = math.ceil((-area.length / 2 - anchor) / pitch)
+                                    k_max = math.floor((area.length / 2 - anchor) / pitch)
+                                    for kk in range(k_min, k_max + 1):
+                                        pos = anchor + kk * pitch
+                                        if abs(pos) <= area.length / 2 + 0.15:
+                                            full_marks.append(pos)
+                                    if len(full_marks) >= 2:
+                                        marks = full_marks
                             for lo, hi in zip(marks, marks[1:]):
                                 if lo <= along <= hi and 2.0 <= hi - lo <= 4.3:
                                     mid = (lo + hi) / 2
@@ -834,7 +886,9 @@ class LiveStickerObservations:
                                     # 单侧视角对车头/车尾轮胎的深度投影会向相机偏移约 1.5~2.5m，仅按横向(x)检验压线。
                                     adj_x = area.pos_x + along * math.cos(heading)
                                     adj_y = area.pos_y + along * math.sin(heading)
-                            if len(marks) >= 2 and 4.0 < area.width < 9.0:
+                            # 宽 4~9m 的单排正常停车区均为垂直车位，即使宽 FOV 暂未凑齐两条隔线也必须按垂直车位朝向核验，
+                            # 避免把 4.6m 车长横向摆放导致端头合法车必误报越界。
+                            if 4.0 < area.width < 9.0:
                                 car = ObservedParkedVehicle(tag, adj_x, adj_y, heading + math.pi / 2, 4.6, 1.85,
                                                             sticker_color=color, vehicle_category=category)
                             else:
@@ -847,18 +901,30 @@ class LiveStickerObservations:
                                 or (track.locate() is not None and len(track.rays) >= 3)
                             )
                             if decision.is_violation and ground_agrees:
-                                # 外边界附近容易把画面截断的车尾当成车心。要求两个近似沿车位排列方向一致的
-                                # 独立读数，或至少两个读数确实越过外边界，才凭单侧画面报告这类违规。
-                                edge_margin = area.length / 2 - car.width_m / 2 - 0.25
-                                if 4.0 < area.width < 9.0 and abs(along) >= edge_margin and track.locate() is None:
+                                # 外边界端头车位附近：交点 triangulate 易因单侧大广角偏移 0.3~0.5m 触及外缘线，
+                                # 若车轮地面观测中位数严格落在端头合法车位内且无越界实测，则不因单侧交点外漂误报。
+                                edge_margin = area.length / 2 - car.width_m / 2 - 0.35
+                                if 4.0 < area.width < 9.0 and abs(along) >= edge_margin and track.ground_points:
                                     along_points = [(gx - area.pos_x) * math.cos(heading)
                                                     + (gy - area.pos_y) * math.sin(heading)
                                                     for gx, gy in track.ground_points]
-                                    same_edge = [math.copysign(1.0, along) * value for value in along_points]
-                                    aligned = sum(abs(value - along) < 0.55 for value in along_points)
-                                    outside = sum(value > area.length / 2 + 0.15 for value in same_edge)
-                                    if len(ray_sides) < 2 and aligned < 2 and outside < 2:
-                                        continue
+                                    outside = sum(abs(value) > area.length / 2 + 0.15 for value in along_points)
+                                    if outside == 0 and len(along_points) >= 2:
+                                        med_along = float(np.median(along_points))
+                                        if abs(med_along) < area.length / 2 - (car.width_m / 2 - 0.22):
+                                            med_car = ObservedParkedVehicle(
+                                                tag,
+                                                area.pos_x + med_along * math.cos(heading),
+                                                area.pos_y + med_along * math.sin(heading),
+                                                car.yaw_rad, car.length_m, car.width_m,
+                                                sticker_color=color, vehicle_category=category,
+                                            )
+                                            if not evaluate_parking_zone_violation(med_car, slots, restricted, shrink_margin_m=0.22).is_violation:
+                                                continue
+                                    if track.locate() is None:
+                                        aligned = sum(abs(value - along) < 0.55 for value in along_points)
+                                        if len(ray_sides) < 2 and aligned < 2 and outside < 2:
+                                            continue
                                 parked.append(tag)
             for key in violations:
                 rule=self.rules[key]

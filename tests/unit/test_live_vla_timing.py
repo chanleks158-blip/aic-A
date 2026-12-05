@@ -321,14 +321,64 @@ def test_dynamic_perimeter_patrol_covers_four_sides_for_dynamic_scenes():
 
     fn = NS(id="fn", type=RegionType.FUNCTION_ZONE, pos_x=0.0, pos_y=0.0, ori_z=0.0, length=50.0, width=50.0)
     pts_fn = _dynamic_perimeter_patrol([fn], (28.0, -4.0), functional_survey=True)
-    assert len(pts_fn) == 9
-    assert pts_fn[0] == pts_fn[-1]
-    assert any(p[1] >= 25.5 for p in pts_fn) and any(p[1] <= -25.5 for p in pts_fn)
-    assert any(p[0] <= -25.5 for p in pts_fn)
+    assert len(pts_fn) == 8
+    assert pts_fn[0][0] >= 25.5 and pts_fn[0][1] >= 25.5
+    assert any(p[1] <= -25.5 for p in pts_fn) and any(p[0] <= -25.5 for p in pts_fn)
 
     normal = NS(id="n", type=RegionType.NORMAL_PARKING, pos_x=26.2, pos_y=0.0, ori_z=0.0, length=30.0, width=6.0)
     wide = NS(id="r", type=RegionType.RESTRICTED_PARKING, pos_x=26.2, pos_y=26.1, ori_z=0.0, length=40.0, width=40.0)
     pts_pk = _dynamic_perimeter_patrol([normal, wide], (49.0, 4.55), functional_survey=False)
-    assert len(pts_pk) == 7
-    assert pts_pk[0][0] >= 46.8
-    assert any(p[1] >= 46.5 for p in pts_pk) and any(p[0] <= 6.0 for p in pts_pk)
+    assert len(pts_pk) == 6
+    assert 45.0 <= pts_pk[0][0] <= 46.5 and abs(pts_pk[0][1] - 26.1) < 1e-6
+    assert any(p[1] >= 46.5 for p in pts_pk) and any(p[0] <= 7.0 for p in pts_pk)
+
+
+def test_normal_parking_end_slot_snaps_divider_pitch_without_drift_false_positive():
+    from src.perception.live_sticker_observations import LiveStickerObservations
+
+    normal = NS(id="n", type=RegionType.NORMAL_PARKING, pos_x=26.2, pos_y=0.0, ori_z=0.0, length=30.0, width=6.0)
+    wide = NS(id="r", type=RegionType.RESTRICTED_PARKING, pos_x=26.2, pos_y=26.1, ori_z=0.0, length=40.0, width=40.0)
+    tracker = LiveStickerObservations([normal, wide])
+    # 模拟宽 FOV 相机观测到略有 -0.06m 误差的车位隔线（若仅从左端累加 11 次将漂移 -0.66m 误判右端合法车）
+    for offset in (-12.50, -10.06, -7.62, -5.18):
+        tracker.dividers["n"].append([offset, [(10.0, 4.5), (14.0, 4.5)]])
+    legal = tracker.tracks["B-01"]
+    legal.rays = [(38.0, 4.5, -1.2), (40.0, 4.5, -1.5), (42.0, 4.5, -2.0)]
+    legal.ground_points = [(40.19, 0.25), (40.05, 0.68), (40.23, 0.74)]
+    legal.hatched_ground = [False, False, False]
+    legal.colors = ["红色", "红色", "红色"]
+    legal.categories = ["轿车", "轿车", "轿车"]
+    legal.confidences = [0.92, 0.90, 0.91]
+    parked, _ = tracker.reports()
+    assert "B-01" not in parked
+
+    # 真正骑线停放的车（along=0.0 正压中线）仍必须被稳定检出
+    illegal = tracker.tracks["B-09"]
+    illegal.rays = [(24.0, 4.5, -1.1), (26.2, 4.5, -1.57), (28.4, 4.5, -2.0)]
+    illegal.ground_points = [(26.2, 0.1), (26.15, 0.2), (26.25, -0.1)]
+    illegal.hatched_ground = [False, False, False]
+    illegal.colors = ["红色", "红色", "红色"]
+    illegal.categories = ["轿车", "轿车", "轿车"]
+    illegal.confidences = [0.92, 0.90, 0.91]
+    parked2, _ = tracker.reports()
+    assert "B-09" in parked2 and "B-01" not in parked2
+
+    # 即使暂未观测到任何隔线，宽 6m 单排正常区端头合法车仍须按垂直车位核验，不得误报
+    tracker_nomark = LiveStickerObservations([normal, wide])
+    legal2 = tracker_nomark.tracks["B-03"]
+    legal2.rays = [(38.0, 4.5, -1.2), (40.0, 4.5, -1.5), (42.0, 4.5, -2.0)]
+    legal2.ground_points = [(40.35, 1.16), (40.05, 1.19), (40.76, 0.93)]
+    legal2.hatched_ground = [False, False, False]
+    legal2.colors = ["红色", "红色", "红色"]
+    legal2.categories = ["轿车", "轿车", "轿车"]
+    legal2.confidences = [0.92, 0.90, 0.91]
+    # 跨车误读清洗：B-02 在 B-03 处误读 1 帧 + 在禁停区实读 1 帧，清洗后仍正确检出 B-02 且不误报 B-03
+    split = tracker_nomark.tracks["B-02"]
+    split.rays = [(39.0, 4.5, -1.4), (7.0, 24.3, 0.0)]
+    split.ground_points = [(40.60, 0.20), (14.83, 24.37)]
+    split.hatched_ground = [False, True]
+    split.colors = ["红色", "红色"]
+    split.categories = ["轿车", "轿车"]
+    split.confidences = [0.85, 0.88]
+    parked3, _ = tracker_nomark.reports()
+    assert "B-03" not in parked3 and "B-02" in parked3
