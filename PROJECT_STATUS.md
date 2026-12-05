@@ -1,9 +1,9 @@
 # PROJECT_STATUS.md — Team_A 跨会话实时状态与断点还原台账
 
-- **最后更新时间**：2026-12-05 17:22 (UTC+8)
+- **最后更新时间**：2026-12-05 19:10 (UTC+8)
 - **队伍标识**：`TEAM_ID = Team_A`（独立完整参赛队伍，物理隔离在 `E:\反重力\Team_A`）
 - **外部场景数据**：`E:\AIC2026_MetaCar_Data\scenes`（37 个必下场景纯净落盘 E 盘，NTFS 联接挂载）
-- **安全还原点（Git Tag）**：`checkpoint-final-all-90pct-zero-regression-20261205`（10/10 新泛化变体全员 ≥90% + 原版 M-01/M-02/M-03 零回归复测收官基线；另保留 `checkpoint-all-90pct-generalization-20261205`、`checkpoint-generalization-v2-20261205`、`checkpoint-vla-03-772-900-baseline`、`checkpoint-vla-03-691-750-baseline`、`checkpoint-generalization-20261205`、`checkpoint-35of36-deliverable`、`checkpoint-c05-2076`、`checkpoint-12of12-fullscore`）
+- **初赛终版封存（Git Tag）**：`preliminary-final-20261205`（已确认初赛不涉及《港口迷雾》，初赛全集 35 项原版 + 10/10 新增泛化变体全员 ≥90% + 原版 M-01/M-02/M-03 零回归复测封存终版；另保留 `checkpoint-final-all-90pct-zero-regression-20261205`、`checkpoint-all-90pct-generalization-20261205`、`checkpoint-generalization-v2-20261205`、`checkpoint-vla-03-772-900-baseline`、`checkpoint-vla-03-691-750-baseline`、`checkpoint-generalization-20261205`、`checkpoint-35of36-deliverable`、`checkpoint-c05-2076`、`checkpoint-12of12-fullscore`）
   - 统一运行入口：`python main.py`（自动覆盖 27 单项 + 5 连续 + 3 VLA），多车协同：`python main.py --mode logistics`；一键生成匿名提交包：`python scripts/build_deliverable.py`（输出 `submission/frozen/code/` 与 `code_deliverable.zip`）。
   - 比对基线可用 `git diff checkpoint-c05-2076`。如需运行旧版，先在本队目录内创建独立副本，保留当前版本与实测记录。
 
