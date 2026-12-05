@@ -114,6 +114,8 @@ def test_functional_zone_route_passes_entrance_board_straight_first():
     assert abs(pts[0][1] - (-4.05)) < 0.2
     assert 10.0 <= pts[0][0] <= 20.0
     assert len(pts) >= 7
+    # 入口侧南北折返边须距入口规则牌立杆（x=+25.0）留足 >=2.8m 横向余量，避免被立杆卡阻。
+    assert pts[4][0] >= 27.8 and pts[5][0] >= 27.8
 
 
 def test_normal_parking_interpolates_occluded_divider_for_straddling_car():
@@ -382,3 +384,63 @@ def test_normal_parking_end_slot_snaps_divider_pitch_without_drift_false_positiv
     split.confidences = [0.85, 0.88]
     parked3, _ = tracker_nomark.reports()
     assert "B-03" not in parked3 and "B-02" in parked3
+
+
+def test_functional_zone_retains_roof_spread_and_ignores_sandy_ground():
+    import cv2
+    import numpy as np
+    from src.multimodal.violation_engine import parse_functional_zone_rule
+    from src.perception.live_sticker_observations import LiveStickerObservations, inspection_corridor
+
+    # 1) 功能区 5 视点三轮车纵深扩散 ~2.8m 不应被 2.5m 门限误丢弃；且 1 视点同色重影靠近确认车中位落点时应被抑制
+    zone = NS(id="fn", type=RegionType.FUNCTION_ZONE, pos_x=0.0, pos_y=0.0, ori_z=0.0, width=50.0, length=50.0)
+    tracker = LiveStickerObservations([zone])
+    tracker.rules["R01"] = parse_functional_zone_rule("R01", "不允许蓝色小轿车")
+    tracker.rules["R02"] = parse_functional_zone_rule("R02", "禁止三轮车")
+    tracker.rule_regions["R01"] = zone.id
+    tracker.rule_regions["R02"] = zone.id
+
+    tri = tracker.tracks["C-03"]
+    tri.rays = [(25.0, -5.0, 2.2), (25.0, -4.0, 2.18), (25.0, -3.0, 2.15), (25.0, -2.0, 2.12), (25.0, -1.0, 2.10)]
+    tri.ground_points = [(20.4, 1.3), (19.5, 4.9), (18.7, 4.4), (20.2, 1.5), (17.2, 5.2)]
+    tri.colors = ["绿色"] * 5
+    tri.categories = ["三轮车"] * 5
+    tri.confidences = [0.89] * 5
+
+    blue_car = tracker.tracks["C-04"]
+    # 浅交角射线在 (15.9, 13.9) 相交，而真实地面中位落点在 (20.5, 10.7)
+    blue_car.rays = [(25.0, 5.0, 2.38), (25.0, 7.0, 2.48)]
+    blue_car.ground_points = [(20.5, 10.7), (20.6, 10.8), (20.4, 10.6)]
+    blue_car.colors = ["蓝色", "蓝色"]
+    blue_car.categories = ["轿车", "轿车"]
+    blue_car.confidences = [0.92, 0.91]
+
+    ghost = tracker.tracks["C-02"]
+    ghost.rays = [(22.0, 6.0, 2.5)]
+    ghost.ground_points = [(17.8, 9.0)]  # 距 (20.5, 10.7) 仅 3.2m
+    ghost.colors = ["蓝色"]
+    ghost.categories = ["轿车"]
+    ghost.confidences = [0.82]
+
+    _, violations = tracker.reports()
+    assert violations["R02"] == ["C-03"]
+    assert violations["R01"] == ["C-04"]
+
+    # 2) 蓝底边界外低饱和沙土路面（H=18, S=90）不得被误判为橙色车体障碍；高饱和橙车（S=190）应稳定检出
+    cam = NS(
+        image_width=640, image_height=360,
+        intrinsic_matrix=[184.75, 0.0, 320.0, 0.0, 184.75, 180.0, 0.0, 0.0, 1.0],
+        position=NS(x=0.0, y=0.0, z=1.5),
+    )
+    hsv_scene = np.zeros((360, 640, 3), dtype=np.uint8)
+    hsv_scene[:, :400] = (102, 120, 180)   # 浅蓝功能区路面（占多数行宽）
+    hsv_scene[:, 400:] = (18, 90, 175)     # 区外沙土路面（低饱和，S=90）
+    bgr_sand = cv2.cvtColor(hsv_scene, cv2.COLOR_HSV2BGR)
+    vis_sand, body_sand = inspection_corridor(bgr_sand, cam, include_amber=True)
+    assert vis_sand is True and body_sand is None
+
+    hsv_car = hsv_scene.copy()
+    hsv_car[210:255, 290:350] = (16, 190, 170)  # 正前方饱和橙棕色车体
+    bgr_car = cv2.cvtColor(hsv_car, cv2.COLOR_HSV2BGR)
+    vis_car, body_car = inspection_corridor(bgr_car, cam, include_amber=True)
+    assert vis_car is True and body_car is not None and body_car[0] < 10.0

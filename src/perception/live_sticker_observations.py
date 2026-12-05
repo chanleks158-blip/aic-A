@@ -90,8 +90,8 @@ def visible_car_observations(image, camera, camera_pose, include_amber=False):
         ("绿色", "三轮车", green_body),
     ]
     if include_amber:
-        # 蓝底功能区无黄色禁停网格：纳入橙/棕/琥珀色车漆与水马锥桶，避免对橙棕色小轿车视而不见导致正面顶撞。
-        amber_body = (hue >= 10) & (hue <= 26) & (sat > 85) & (val > 35) & (contrast > 50)
+        # 蓝底动态功能区无黄色禁停网格：仅纳入高饱和橙/琥珀车漆与水马锥桶（sat>125），严格排除区外浅黄/沙土路面避免假墙误刹。
+        amber_body = (hue >= 10) & (hue <= 25) & (sat > 125) & (val > 35) & (val < 215) & (contrast > 52)
         paint_specs.append(("黄色", "轿车", amber_body))
     for paint_color, default_cat, paint_mask in paint_specs:
         mask = np.uint8(paint_mask) * 255
@@ -151,7 +151,7 @@ def inspection_corridor(image, cam, include_amber=False):
     green_body = (hue >= 46) & (hue <= 84) & (sat > 55) & (val > 25) & (val < 155) & (contrast > 45)
     body = red_body | blue_body | green_body
     if include_amber:
-        amber_body = (hue >= 10) & (hue <= 26) & (sat > 85) & (val > 35) & (contrast > 48)
+        amber_body = (hue >= 10) & (hue <= 25) & (sat > 125) & (val > 35) & (val < 215) & (contrast > 52)
         body = body | amber_body
     yy, xx = np.indices(val.shape)
     distance = cam.position.z * fy / np.maximum(1.0, top + 2 * yy - v0)
@@ -509,14 +509,16 @@ class LiveStickerObservations:
             camera_yaw = local_yaw
         return cx, cy, camera_yaw
 
-    def update_parked_bodies(self, image, cam, pose, moving_xy=()):
+    def update_parked_bodies(self, image, cam, pose, moving_xy=(), include_amber=False):
         """在主循环低延迟更新可见停放车身及主色/车型投票，供避障路径绕行与违规车优先补拍；自动剔除动态车辆投影避免生成幽灵静态障碍。"""
         parking_regions = [r for r in self.regions if r.type.value in (0, 1, 2)]
         if not parking_regions:
             return
         cx, cy, camera_yaw = self._camera_world_pose(cam, pose)
         is_func = any(r.type.value == 2 for r in parking_regions)
-        for ox, oy, color, category in visible_car_observations(image, cam, (cx, cy, camera_yaw), include_amber=is_func):
+        for ox, oy, color, category in visible_car_observations(
+            image, cam, (cx, cy, camera_yaw), include_amber=bool(is_func and include_amber)
+        ):
             if not any(point_in_convex_polygon(ox, oy, self.polygons[r.id]) for r in parking_regions):
                 continue
             if moving_xy and any(math.hypot(ox - mx, oy - my) < 4.8 for mx, my in moving_xy):
@@ -549,7 +551,7 @@ class LiveStickerObservations:
         )
         return any(is_vehicle_violating_zone_rule(probe, rule) for rule in self.rules.values())
 
-    def observe(self, readings, cameras, pose, frames, moving_xy=()):
+    def observe(self, readings, cameras, pose, frames, moving_xy=(), include_amber=False):
         for cam_id, lines in readings:
             cam = cameras.get(cam_id)
             if cam is None:
@@ -558,7 +560,7 @@ class LiveStickerObservations:
             h, w = image.shape[:2]
             cx, cy, camera_yaw = self._camera_world_pose(cam, pose)
             K = cam.intrinsic_matrix
-            self.update_parked_bodies(image, cam, pose, moving_xy=moving_xy)
+            self.update_parked_bodies(image, cam, pose, moving_xy=moving_xy, include_amber=include_amber)
             for region in self.regions:
                 if region.type.value != 0:
                     continue
@@ -742,8 +744,19 @@ class LiveStickerObservations:
             if point is None and track.ground_points:
                 cloud = np.array(track.ground_points)
                 median = np.median(cloud, axis=0)
-                if np.median(np.linalg.norm(cloud - median, axis=1)) < 2.5:
+                spread = float(np.median(np.linalg.norm(cloud - median, axis=1)))
+                if spread < 2.5:
                     point = tuple(float(v) for v in median)
+                elif self.rules and spread < 4.5:
+                    # 宽阔功能区内，车顶编号牌远近多视点投影存在 2.5~4.0m 纵深扩散；若多数落点及中位点均位于功能区内则保留该车定位。
+                    func_polys = [self.polygons[r.id] for r in self.regions if r.type.value == 2]
+                    if any(point_in_convex_polygon(float(median[0]), float(median[1]), poly) for poly in func_polys):
+                        inside = sum(
+                            1 for gp in track.ground_points
+                            if any(point_in_convex_polygon(gp[0], gp[1], poly) for poly in func_polys)
+                        )
+                        if inside >= max(1, len(track.ground_points) // 2):
+                            point = tuple(float(v) for v in median)
             if point is None and not (restricted and any(track.hatched_ground) and sum(track.hatched_ground) > len(track.hatched_ground) * 0.65):
                 continue
             support = (len(track.rays), len(track.ground_points), 1 if (dominant_len and len(tail) == dominant_len) else 0)
@@ -780,7 +793,11 @@ class LiveStickerObservations:
                 for _, _, other_track, other_point in deduped:
                     if other_point is None or len(other_track.rays) < 2:
                         continue
-                    if math.dist(point, other_point) >= 4.8:
+                    dist_to_other = math.dist(point, other_point)
+                    if other_track.ground_points:
+                        other_med = tuple(float(v) for v in np.median(np.array(other_track.ground_points), axis=0))
+                        dist_to_other = min(dist_to_other, math.dist(point, other_med))
+                    if dist_to_other >= 4.8:
                         continue
                     o_col, o_cat = _dominant_attr(other_track)
                     same_col = (col == "未知" or o_col == "未知" or col == o_col)

@@ -327,10 +327,10 @@ def recognize(frames, engine, parking_survey=False, read_rule_board=False, stick
                     if best_hit is None and not hits:
                         hits = hits_flip
                 has_digit_hint = any(any(ch.isdigit() or ch == "-" for ch in item.text) for item in hits + hits_flip)
-                norm_min_w = max(11, int(round((16 if functional_stickers else 20) * fx_scale)))
-                norm_min_h = max(4, int(round((6 if functional_stickers else 8) * fx_scale)))
-                if (parking_survey or read_rule_board) and best_hit is None and w >= norm_min_w and h >= norm_min_h:
-                    # 针对背光/暗黄低对比度顶牌（无须依赖首轮数字线索）补跑归一化与拉伸灰度正反两向识字。
+                norm_min_w = max(11, int(round((24 if fx_scale >= 0.90 else 16) * fx_scale)))
+                norm_min_h = max(4, int(round((9 if fx_scale >= 0.90 else 6) * fx_scale)))
+                if (parking_survey or read_rule_board) and best_hit is None and w >= norm_min_w and h >= norm_min_h and (has_digit_hint or fx_scale < 0.90 or (functional_stickers and rank == 0)):
+                    # 标准 FOV 下沿用数字线索过滤保持 0.4s 高帧率识字；宽 FOV（fx<165）或首选大顶牌补跑归一化灰度。
                     gray = cv2.cvtColor(clean_pad, cv2.COLOR_BGR2GRAY)
                     norm_g = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
                     gray_bgr = cv2.cvtColor(norm_g, cv2.COLOR_GRAY2BGR)
@@ -338,7 +338,7 @@ def recognize(frames, engine, parking_survey=False, read_rule_board=False, stick
                         engine.recognize_line(gray_bgr) + engine.recognize_line(cv2.flip(gray_bgr, 1)),
                         0.75,
                     )
-                    if best_hit is None and (functional_stickers or has_digit_hint):
+                    if best_hit is None and (has_digit_hint or fx_scale < 0.90):
                         inner = crop[1:max(2, h - 1), 2:max(3, w - 2)]
                         if inner.size:
                             ig = cv2.normalize(cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY), None, 0, 255, cv2.NORM_MINMAX)
@@ -516,10 +516,15 @@ def recognize(frames, engine, parking_survey=False, read_rule_board=False, stick
                     continue
                 strips.append((w*h, x, y, w, h))
             known_prefixes = sticker_memory.get("prefixes", set()) if sticker_memory is not None else set()
-            for _, x, y, w, h in sorted(strips, reverse=True)[:5]:
+            strip_limit = 5 if fx_scale < 0.90 else 3
+            for _, x, y, w, h in sorted(strips, reverse=True)[:strip_limit]:
                 tile = image[max(0, y-2):y+h+2, max(0, x-3):x+w+3]
                 readout = []
-                for channel in (np.min(tile, axis=2), tile[:, :, 2], cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)):
+                strip_channels = (
+                    (np.min(tile, axis=2), tile[:, :, 2], cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY))
+                    if fx_scale < 0.90 else (tile[:, :, 2], np.min(tile, axis=2))
+                )
+                for channel in strip_channels:
                     contrast = cv2.normalize(channel, None, 0, 255, cv2.NORM_MINMAX)
                     contrast = cv2.cvtColor(contrast, cv2.COLOR_GRAY2BGR)
                     enlarged = cv2.resize(contrast, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
@@ -527,7 +532,7 @@ def recognize(frames, engine, parking_survey=False, read_rule_board=False, stick
                         tag = _normalize_vehicle_tag(hit.text, known_prefixes)
                         if tag and hit.confidence >= 0.75:
                             readout.append((hit.confidence, tag))
-                    if readout and readout[-1][0] >= 0.83:
+                    if readout and readout[-1][0] >= (0.83 if fx_scale < 0.90 else 0.80):
                         break
                 if readout:
                     confidence, tag = max(readout)
@@ -535,9 +540,12 @@ def recognize(frames, engine, parking_survey=False, read_rule_board=False, stick
                         detections.append(OCRDetection(tag, confidence, (x, y, x+w, y+h)))
             from src.perception.live_sticker_observations import visible_open_cabin, visible_sedan
             if len(known_prefixes) == 1:
-                # 浅明车漆与斜视车门复核：分别在 R 通道（蓝/绿车）与 min(B,G,R) 通道（红/黄全色车）提取白字，避免红车 R 通道整车粘连。
-                side_labels = []
-                for channel_mask in (np.uint8(red_channel > 125) * 255, np.uint8(min_channel > 125) * 255):
+                # 浅明车漆与斜视车门复核：宽 FOV 全色复核保召回；标准 FOV 蓝车优先独占 R 通道配额保持高帧率。
+                blue_labels = []
+                other_labels = []
+                for idx_ch, channel_mask in enumerate((np.uint8(red_channel > 125) * 255, np.uint8(min_channel > 125) * 255)):
+                    if idx_ch == 1 and fx_scale >= 0.90 and len(blue_labels) >= 2:
+                        break
                     channel_mask[:int(image.shape[0] * 0.535)] = 0
                     channel_mask[int(image.shape[0] * 0.71):] = 0
                     channel_mask = cv2.morphologyEx(channel_mask, cv2.MORPH_CLOSE, np.ones((2, 5), np.uint8))
@@ -546,25 +554,37 @@ def recognize(frames, engine, parking_survey=False, read_rule_board=False, stick
                         if not (max(12, int(round(18 * fx_scale))) <= w <= 68 and max(4, int(round(5 * fx_scale))) <= h <= 17 and 2.25*h <= w <= 6.3*h):
                             continue
                         box = (x, y, x+w, y+h)
+                        existing = blue_labels + other_labels
                         if any(abs((x + w / 2) - (sb[0] + sb[2]) / 2) < 8 and abs((y + h / 2) - (sb[1] + sb[3]) / 2) < 6
-                               for _, sb, _, _ in side_labels):
+                               for _, sb, _, _ in existing):
                             continue
                         tile = image[max(0, y-3):y+h+2, max(0, x-2):x+w+2]
-                        is_blue_sedan = (
-                            np.mean(tile[:, :, 0].astype(np.int16) - tile[:, :, 2] > 25) >= 0.5
-                            and visible_sedan(image, box, "蓝色")
-                        )
-                        is_other_sedan = (not is_blue_sedan) and any(
-                            visible_sedan(image, box, col) for col in ("红色", "绿色", "黄色")
-                        )
-                        if not (is_blue_sedan or is_other_sedan):
-                            continue
+                        if idx_ch == 0:
+                            is_blue_sedan = (
+                                np.mean(tile[:, :, 0].astype(np.int16) - tile[:, :, 2] > 25) >= 0.5
+                                and visible_sedan(image, box, "蓝色")
+                            )
+                            if not is_blue_sedan:
+                                continue
+                        else:
+                            is_blue_sedan = False
+                            if not any(visible_sedan(image, box, col) for col in ("红色", "绿色", "黄色")):
+                                continue
                         if any(x-4 < (hit.bbox_xyxy[0]+hit.bbox_xyxy[2])/2 < x+w+4 and
                                y-4 < (hit.bbox_xyxy[1]+hit.bbox_xyxy[3])/2 < y+h+4
                                and hit.confidence >= 0.79 for hit in detections):
                             continue
-                        side_labels.append((w*h, box, tile, is_blue_sedan))
-                for _, box, tile, is_blue_sedan in sorted(side_labels, key=lambda item: item[0], reverse=True)[:3]:
+                        if is_blue_sedan:
+                            blue_labels.append((w*h, box, tile, True))
+                        else:
+                            other_labels.append((w*h, box, tile, False))
+                if fx_scale < 0.90:
+                    picked_labels = sorted(blue_labels + other_labels, key=lambda item: item[0], reverse=True)[:4]
+                else:
+                    picked_labels = sorted(blue_labels, key=lambda item: item[0], reverse=True)[:3]
+                    if len(picked_labels) < 2 and other_labels:
+                        picked_labels.extend(sorted(other_labels, key=lambda item: item[0], reverse=True)[:1])
+                for _, box, tile, is_blue_sedan in picked_labels:
                     gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY) if is_blue_sedan else np.min(tile, axis=2)
                     gray = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
                     gray = cv2.copyMakeBorder(gray, 2, 3, 3, 3, cv2.BORDER_CONSTANT, value=int(np.median(gray)))
@@ -692,7 +712,8 @@ def inspection_points(regions, origin):
             length, width = reg.length, reg.width
         entry_sign = math.copysign(1.0, u or 1.0)
         far_x = -entry_sign * (length / 2 + 0.8)
-        near_x = entry_sign * (length / 2 + 0.8)
+        # 入口侧边界中点矗立物理规则牌立杆；入口侧外绕折返通道外移至 +3.2m 彻底避开立杆，保证顺畅切换至南半区全覆盖巡检。
+        near_x = entry_sign * (length / 2 + 3.2)
         board_pass_x = entry_sign * max(4.0, length / 2 - 9.0)
         first_side = math.copysign(1.0, v)
         # 从区域边界内外观察同一侧，补足车门掠视、车顶只见薄边造成的漏读。
@@ -772,7 +793,7 @@ def _dynamic_perimeter_patrol(regions, origin, functional_survey):
         hx = reg.length / 2.0 + 0.6
         hy = reg.width / 2.0 + 0.6
         ring_local = [
-            (hx, 0.0), (hx, hy), (0.0, hy), (-hx, hy),
+            (hx + 2.2, 0.0), (hx, hy), (0.0, hy), (-hx, hy),
             (-hx, 0.0), (-hx, -hy), (0.0, -hy), (hx, -hy),
         ]
         ring_world = [
@@ -968,7 +989,10 @@ def run_session(api, static, engine=None):
                 processed_sample=sampled_at
                 future = None
                 if mode=="inspection" and view is not None:
-                    inspector.observe(observed, view[0], view[1], view[2], moving_xy=view[3])
+                    inspector.observe(
+                        observed, view[0], view[1], view[2],
+                        moving_xy=view[3], include_amber=(functional_survey and seen_moving_traffic),
+                    )
                     for camera, detections in observed:
                         if detections and camera in view[2]:
                             cv2.imencode(".jpg", view[2][camera])[1].tofile(
@@ -1140,10 +1164,15 @@ def run_session(api, static, engine=None):
                         angle = math.remainder(cam.orientation.ori_z, 360)
                         # 前方及左右侧相机同步更新停放车体（剔除动态社会车投影），转弯前即掌握真实停放车辆位置。
                         if abs(angle) <= 105:
-                            inspector.update_parked_bodies(frame.frame, cam, (x, y, yaw), moving_xy=moving_xy)
+                            inspector.update_parked_bodies(
+                                frame.frame, cam, (x, y, yaw),
+                                moving_xy=moving_xy, include_amber=(functional_survey and seen_moving_traffic),
+                            )
                         if min(abs(angle), 180 - abs(angle)) > 12:
                             continue
-                        visible, body = inspection_corridor(frame.frame, cam, include_amber=functional_survey)
+                        visible, body = inspection_corridor(
+                            frame.frame, cam, include_amber=(functional_survey and seen_moving_traffic),
+                        )
                         if abs(angle) > 168:
                             rear_clear = visible and (body is None or body[0] > 4.2)
                         elif body:
@@ -1183,7 +1212,7 @@ def run_session(api, static, engine=None):
                             if not any(math.hypot(b.pos_x - ox, b.pos_y - oy) < 2.6 for b in inspector.parked_bodies):
                                 inspector.parked_bodies.append(SurveyObstacle(ox, oy, length=3.0, width=2.0, observations=3))
                         reverse_ready = False
-                        retreat = (x, y, elapsed)
+                        retreat = (x, y, elapsed, front_body[1] if front_body is not None else None)
                         physical_move_t = elapsed
                         previous_retreats.append((x, y))
                         print("[巡检避让] 前进受阻，后方相机通道可见，停车后短距退让", flush=True)
@@ -1229,9 +1258,9 @@ def run_session(api, static, engine=None):
                 if (functional_survey and inspector.rules and target and target != entry_waypoint
                         and not seen_moving_traffic
                         and paused_target is None and retreat is None and not stop_after_retreat
-                        and elapsed >= next_inspection and 20 < elapsed < survey_deadline - 22
+                        and elapsed >= next_inspection and 110 < elapsed < survey_deadline - 22
                         and v > 0.7
-                        and inspection_stops < 3
+                        and inspection_stops < 2
                         and (front_body is None or front_body[0] > 7.4)):
                     next_inspection = elapsed + 1.0
                     bodies = [body for body in inspector.parked_bodies if body.observations >= 6]
@@ -1242,8 +1271,8 @@ def run_session(api, static, engine=None):
                         if body.inspection_attempts:
                             continue
                         suspect = inspector.is_body_rule_suspect(body)
-                        # 非规则疑似车仅在 110s 后、且仅 1 次保底近距抽查；规则疑似违规车（如红车/三轮车）随时优先立即近距补拍！
-                        if not suspect and (elapsed <= 110 or inspection_stops >= 1):
+                        # 前 110s 严格保持北侧主走廊高顺畅度不偏航；110s 后优先对规则疑似违规车做最多 2 次近距补拍（非疑似仅保底 1 次）。
+                        if not suspect and inspection_stops >= 1:
                             continue
                         point = (body.pos_x, body.pos_y)
                         forward, lateral = world_to_vehicle_frame(x, y, yaw, *point)
@@ -1367,8 +1396,21 @@ def run_session(api, static, engine=None):
                     elif finished_survey is None:
                         supplemental = []
                         if functional_survey and supplemental_passes < 6 and elapsed < survey_deadline - 16:
-                            identified = [track.locate() or track.ground_points[-1]
-                                          for track in inspector.tracks.values() if track.ground_points]
+                            identified = []
+                            for track in inspector.tracks.values():
+                                if not track.ground_points:
+                                    continue
+                                loc_pt = track.locate()
+                                if loc_pt is not None:
+                                    identified.append(loc_pt)
+                                xs_gp = sorted(p[0] for p in track.ground_points)
+                                ys_gp = sorted(p[1] for p in track.ground_points)
+                                med_x = xs_gp[len(xs_gp) // 2]
+                                med_y = ys_gp[len(ys_gp) // 2]
+                                identified.append((med_x, med_y))
+                                for gp in track.ground_points:
+                                    if math.hypot(gp[0] - med_x, gp[1] - med_y) <= 5.5:
+                                        identified.append(gp)
                             func_regions = [r for r in regions if r.type.value == 2]
                             # 仅保留严格位于功能区内部的车体观测（排除边缘立杆牌），并按规则疑似违规优先 + 观测次数做 6.0m 聚类去重。
                             raw_bodies = []
@@ -1397,14 +1439,14 @@ def run_session(api, static, engine=None):
                                 b for b in raw_bodies
                                 if inspector.is_body_rule_suspect(b)
                                 and b.inspection_attempts < 2
-                                and not any(math.dist((b.pos_x, b.pos_y), pt) < 4.8 for pt in identified)
+                                and not any(math.dist((b.pos_x, b.pos_y), pt) < 5.2 for pt in identified)
                             ]
                             target_pool = unseen_suspects if unseen_suspects else raw_bodies
                             for body in target_pool:
                                 center = (body.pos_x, body.pos_y)
                                 suspect = inspector.is_body_rule_suspect(body)
                                 max_att = 2 if suspect else 1
-                                if body.inspection_attempts >= max_att or any(math.dist(center, point) < 4.8 for point in identified):
+                                if body.inspection_attempts >= max_att or any(math.dist(center, point) < 5.2 for point in identified):
                                     continue
                                 if (not suspect) and any(math.dist(center, visited) < 5.5 for visited in supplemental_targets):
                                     continue
@@ -1425,7 +1467,7 @@ def run_session(api, static, engine=None):
                                         if any(math.dist(view_point, (other.pos_x, other.pos_y)) < 3.6 for other in raw_bodies):
                                             continue
                                         turn = abs(math.remainder(math.atan2(view_y-y, view_x-x)-yaw, 2*math.pi))
-                                        prio = 0.0 if suspect else 500.0
+                                        prio = (0.0 if suspect else 500.0) + (0.0 if body.observations >= 50 else 18.0)
                                         supplemental.append((prio + distance + 1.8*turn, body, view_point))
                         elif parking_violation_survey and supplemental_passes < (7 if (wide_parking_survey and seen_moving_traffic) else (5 if scene_cam_fx < 150.0 else 3)) and elapsed < survey_deadline - 18:
                             # 禁停区定向补巡：若主路线结束后仍有位于禁停区内部、多次目击却未读出车号的车身，自动前去补拍。
@@ -1640,9 +1682,12 @@ def run_session(api, static, engine=None):
                         _, safe_path = path_around_buildings((x, y), target, static_bodies)
                     if safe_path:
                         current_path = safe_path
-                    elif rear_clear and retreat is None and not active_evade and elapsed >= recovery_wait:
+                    elif retreat is not None or stop_after_retreat:
+                        # 正在退让脱困期间等待退让结束再重规划，绝不误判为巡检结束提前交卷。
+                        current_path = []
+                    elif rear_clear and not active_evade and elapsed >= recovery_wait:
                         reverse_ready = False
-                        retreat = (x, y, elapsed)
+                        retreat = (x, y, elapsed, front_body[1] if front_body is not None else None)
                         print("[巡检脱困] 局部路径受阻，先转向短距退让再重规划", flush=True)
                     elif paused_target is not None:
                         if elapsed - approach_started > 4.0:
@@ -1655,9 +1700,9 @@ def run_session(api, static, engine=None):
                         target = patrol.pop(0)
                         current_path = []
                     else:
+                        # 主路线末点受阻时释放 target 让主循环进入定向[补巡]，仅当无补巡候选时才交卷。
                         current_path = []
                         target = None
-                        finished_survey = elapsed
             elif target and not current_path:
                 current_path = resample_polyline([(x, y), target])
             dist = math.dist((x, y), target) if target else 0.0
