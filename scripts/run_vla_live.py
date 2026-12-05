@@ -761,6 +761,56 @@ def inspection_points(regions, origin):
     return points
 
 
+def _dynamic_perimeter_patrol(regions, origin, functional_survey):
+    """检测到动态社会车流时，基于公开区域几何生成贴边外圈优先巡检环线，先零冲突扫全四边再定向补巡。"""
+    if functional_survey:
+        reg = next((r for r in regions if r.type.value == 2), None)
+        if reg is None:
+            return []
+        yaw = -math.radians(reg.ori_z)
+        hx = reg.length / 2.0 + 0.6
+        hy = reg.width / 2.0 + 0.6
+        ring_local = [
+            (hx, 0.0), (hx, hy), (0.0, hy), (-hx, hy),
+            (-hx, 0.0), (-hx, -hy), (0.0, -hy), (hx, -hy),
+        ]
+        ring_world = [
+            (reg.pos_x + u * math.cos(yaw) - v * math.sin(yaw),
+             reg.pos_y + u * math.sin(yaw) + v * math.cos(yaw))
+            for u, v in ring_local
+        ]
+        start_idx = min(range(len(ring_world)), key=lambda i: math.dist(origin, ring_world[i]))
+        ordered = ring_world[start_idx:] + ring_world[:start_idx]
+        ordered.append(ordered[0])
+        return ordered
+
+    allowed = [r for r in regions if r.type.value == 0]
+    restricted = [r for r in regions if r.type.value == 1]
+    if len(allowed) == 1 and len(restricted) == 1:
+        a, b = allowed[0], restricted[0]
+        yaw = -math.radians(b.ori_z)
+        _, v_a = world_to_vehicle_frame(b.pos_x, b.pos_y, yaw, a.pos_x, a.pos_y)
+        open_sign = -math.copysign(1.0, v_a or -1.0)  # 指向远离正常区的禁停区外侧（北侧）
+        hx = b.length / 2.0 + 0.8
+        hy = b.width / 2.0 + 0.8
+        u_orig, _ = world_to_vehicle_frame(b.pos_x, b.pos_y, yaw, *origin)
+        near_x = hx if u_orig >= 0.0 else -hx
+        far_x = -near_x
+        south_y = -open_sign * (b.width / 2.0 - 1.2)
+        north_y = open_sign * hy
+        local = [
+            (near_x, south_y), (near_x, 0.0), (near_x, north_y),
+            (0.0, north_y), (far_x, north_y),
+            (far_x, 0.0), (far_x, south_y),
+        ]
+        return [
+            (b.pos_x + u * math.cos(yaw) - v * math.sin(yaw),
+             b.pos_y + u * math.sin(yaw) + v * math.cos(yaw))
+            for u, v in local
+        ]
+    return []
+
+
 
 def run_session(api, static, engine=None):
     for _stream in (sys.stdout, sys.stderr):
@@ -863,6 +913,7 @@ def run_session(api, static, engine=None):
     obs_velocity_cache = {}
     last_dyn_log = -10.0
     seen_moving_traffic = False
+    dynamic_perimeter_applied = False
     scene_cam_fx = 184.75
     view = None
     capture_pose = None
@@ -1156,6 +1207,23 @@ def run_session(api, static, engine=None):
                 if patrol is None:
                     patrol = inspection_points(regions, (x, y))
                     entry_waypoint = patrol[0] if patrol else None
+                if (seen_moving_traffic and not dynamic_perimeter_applied
+                        and finished_survey is None and paused_target is None and retreat is None):
+                    if functional_survey and (len(inspector.rules) >= 2 or elapsed >= 16.0):
+                        perim = _dynamic_perimeter_patrol(regions, (x, y), functional_survey=True)
+                        if perim:
+                            patrol = perim
+                            target = patrol.pop(0)
+                            active_waypoint = None
+                            current_path = []
+                            dynamic_perimeter_applied = True
+                            print(f"[动态车巡检] 检测到动态社会车辆且已读规则={len(inspector.rules)}，切换外圈优先巡检 余点={len(patrol)} 目标={target}", flush=True)
+                    elif wide_parking_survey and patrol is not None and len(patrol) <= 6:
+                        perim = _dynamic_perimeter_patrol(regions, target or (x, y), functional_survey=False)
+                        if perim:
+                            patrol = perim
+                            dynamic_perimeter_applied = True
+                            print(f"[动态车巡检] 检测到动态社会车辆，首段扫完后切换禁停区外圈优先巡检 后续点={len(patrol)}", flush=True)
                 if (functional_survey and inspector.rules and target and target != entry_waypoint
                         and not seen_moving_traffic
                         and paused_target is None and retreat is None and not stop_after_retreat
@@ -1212,7 +1280,8 @@ def run_session(api, static, engine=None):
                         if paused_target is not None:
                             break
                 if ((functional_survey or wide_parking_survey) and target and retreat is None and paused_target is None
-                        and next_photo_crawl <= elapsed < survey_deadline - 15 and len(slowed_views) < 7 and v > 1.3
+                        and next_photo_crawl <= elapsed < survey_deadline - 15
+                        and len(slowed_views) < (10 if seen_moving_traffic else 7) and v > 1.3
                         and (front_body is None or front_body[0] > 8.2)):
                     next_photo_crawl = elapsed + 0.6
                     seen = [track.locate() or track.ground_points[-1]
@@ -1228,7 +1297,7 @@ def run_session(api, static, engine=None):
                                 for region in regions):
                             continue
                         ahead, side = world_to_vehicle_frame(x, y, yaw, *center)
-                        low_side, high_side = (3.0, 10.0) if wide_parking_survey else (3.6, 8.2)
+                        low_side, high_side = (3.0, 10.5) if (wide_parking_survey or seen_moving_traffic) else (3.6, 8.2)
                         if -1.2 <= ahead <= 6.2 and low_side <= abs(side) <= high_side:
                             unknown.append((abs(ahead - 2.5) + 0.2 * abs(side), center))
                     if unknown:
@@ -1355,7 +1424,7 @@ def run_session(api, static, engine=None):
                                         turn = abs(math.remainder(math.atan2(view_y-y, view_x-x)-yaw, 2*math.pi))
                                         prio = 0.0 if suspect else 500.0
                                         supplemental.append((prio + distance + 1.8*turn, body, view_point))
-                        elif parking_violation_survey and supplemental_passes < (5 if scene_cam_fx < 150.0 else 3) and elapsed < survey_deadline - 18:
+                        elif parking_violation_survey and supplemental_passes < (7 if (wide_parking_survey and seen_moving_traffic) else (5 if scene_cam_fx < 150.0 else 3)) and elapsed < survey_deadline - 18:
                             # 禁停区定向补巡：若主路线结束后仍有位于禁停区内部、多次目击却未读出车号的车身，自动前去补拍。
                             restricted_polys = [
                                 vehicle_obb_corners(r.pos_x, r.pos_y, -math.radians(r.ori_z), r.length, r.width)
@@ -1363,30 +1432,45 @@ def run_session(api, static, engine=None):
                             ]
                             identified = [track.locate() or track.ground_points[-1]
                                           for track in inspector.tracks.values() if track.ground_points]
-                            bodies = [body for body in inspector.parked_bodies if body.observations >= 18]
+                            bodies = []
+                            for b_raw in sorted(inspector.parked_bodies, key=lambda b: b.observations, reverse=True):
+                                if b_raw.observations < 18:
+                                    continue
+                                if any(math.hypot(b_raw.pos_x - b2.pos_x, b_raw.pos_y - b2.pos_y) < 5.0 for b2 in bodies):
+                                    continue
+                                bodies.append(b_raw)
                             standoff = 5.4 if scene_cam_fx < 150.0 else 6.8
                             clear_min = 3.5 if scene_cam_fx < 150.0 else 4.0
+                            max_sup_dist = 65.0 if wide_parking_survey else 42.0
                             for body in bodies:
                                 center = (body.pos_x, body.pos_y)
                                 if body.inspection_attempts or any(math.dist(center, point) < 4.8 for point in identified):
                                     continue
                                 if not any(point_in_convex_polygon(*center, poly) for poly in restricted_polys):
                                     continue
-                                # 优先停在未识别车身正南/正北处正对车门与顶牌，宽 FOV 相机适当拉近补拍距离并保留防撞净距。
+                                # 优先停在未识别车身正南/正北（及动态车流下的正东/正西外侧）正对车门与顶牌，宽 FOV 相机适当拉近补拍距离并保留防撞净距。
                                 ref_yaw = -math.radians(regions[0].ori_z) if regions else 0.0
                                 nx, ny = -math.sin(ref_yaw), math.cos(ref_yaw)
                                 ux, uy = math.cos(ref_yaw), math.sin(ref_yaw)
-                                for side_s in (-1.0, 1.0):
-                                    for shift in (0.0, -2.5, 2.5):
-                                        view_x = body.pos_x + side_s * standoff * nx + shift * ux
-                                        view_y = body.pos_y + side_s * standoff * ny + shift * uy
-                                        view_point = (view_x, view_y)
-                                        distance = math.dist((x, y), view_point)
-                                        if not 4.0 < distance < 42.0:
-                                            continue
-                                        if any(math.dist(view_point, (other.pos_x, other.pos_y)) < clear_min for other in bodies):
-                                            continue
-                                        supplemental.append((distance, body, view_point))
+                                candidate_offsets = [
+                                    (side_s * standoff * nx + shift * ux, side_s * standoff * ny + shift * uy)
+                                    for side_s in (-1.0, 1.0) for shift in (0.0, -2.5, 2.5)
+                                ]
+                                if wide_parking_survey and seen_moving_traffic:
+                                    candidate_offsets.extend(
+                                        (side_u * standoff * ux, side_u * standoff * uy)
+                                        for side_u in (-1.0, 1.0)
+                                    )
+                                for ox_v, oy_v in candidate_offsets:
+                                    view_x = body.pos_x + ox_v
+                                    view_y = body.pos_y + oy_v
+                                    view_point = (view_x, view_y)
+                                    distance = math.dist((x, y), view_point)
+                                    if not 4.0 < distance < max_sup_dist:
+                                        continue
+                                    if any(math.dist(view_point, (other.pos_x, other.pos_y)) < clear_min for other in bodies):
+                                        continue
+                                    supplemental.append((distance, body, view_point))
                         if supplemental:
                             _, body, target = min(supplemental, key=lambda item: item[0])
                             if wide_parking_survey or functional_survey:

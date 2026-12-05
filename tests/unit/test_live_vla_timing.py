@@ -314,3 +314,21 @@ def test_functional_zone_ghost_dedup_and_rule_suspect_priority():
     assert tracker.is_body_rule_suspect(b_red) is True
     assert tracker.is_body_rule_suspect(b_tri) is True
     assert tracker.is_body_rule_suspect(b_blue) is False
+
+
+def test_dynamic_perimeter_patrol_covers_four_sides_for_dynamic_scenes():
+    from scripts.run_vla_live import _dynamic_perimeter_patrol
+
+    fn = NS(id="fn", type=RegionType.FUNCTION_ZONE, pos_x=0.0, pos_y=0.0, ori_z=0.0, length=50.0, width=50.0)
+    pts_fn = _dynamic_perimeter_patrol([fn], (28.0, -4.0), functional_survey=True)
+    assert len(pts_fn) == 9
+    assert pts_fn[0] == pts_fn[-1]
+    assert any(p[1] >= 25.5 for p in pts_fn) and any(p[1] <= -25.5 for p in pts_fn)
+    assert any(p[0] <= -25.5 for p in pts_fn)
+
+    normal = NS(id="n", type=RegionType.NORMAL_PARKING, pos_x=26.2, pos_y=0.0, ori_z=0.0, length=30.0, width=6.0)
+    wide = NS(id="r", type=RegionType.RESTRICTED_PARKING, pos_x=26.2, pos_y=26.1, ori_z=0.0, length=40.0, width=40.0)
+    pts_pk = _dynamic_perimeter_patrol([normal, wide], (49.0, 4.55), functional_survey=False)
+    assert len(pts_pk) == 7
+    assert pts_pk[0][0] >= 46.8
+    assert any(p[1] >= 46.5 for p in pts_pk) and any(p[0] <= 6.0 for p in pts_pk)
