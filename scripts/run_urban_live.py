@@ -601,6 +601,12 @@ def _parking_plan(objects, end_xy, ego_x, ego_y, yaw, pitch, wheelbase, scene_na
 
 
 def run_once() -> None:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     import metacar  # type: ignore
 
     busy_ports = _check_metacar_ports_free((5061, 5063))

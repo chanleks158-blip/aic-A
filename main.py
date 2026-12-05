@@ -62,7 +62,18 @@ def resolve_runner_name(mode: str) -> str:
     return "urban_and_vla"
 
 
+def _ensure_utf8_console() -> None:
+    """防止 Windows 默认 GBK 控制台输出 m/s² 等字符时触发 UnicodeEncodeError 崩溃。"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _ensure_utf8_console()
     parser = build_parser()
     args = parser.parse_args(argv)
 

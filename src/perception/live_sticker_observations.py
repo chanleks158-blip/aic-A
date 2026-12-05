@@ -56,10 +56,17 @@ class SurveyObstacle:
     width: float = 3.0
     observations: int = 1
     inspection_attempts: int = 0
+    color_counts: dict = field(default_factory=lambda: defaultdict(int))
+    category_counts: dict = field(default_factory=lambda: defaultdict(int))
+
+    def dominant_color_and_category(self):
+        color = max(self.color_counts, key=self.color_counts.get) if self.color_counts else "未知"
+        category = max(self.category_counts, key=self.category_counts.get) if self.category_counts else "未知"
+        return color, category
 
 
-def visible_car_centers(image, camera, camera_pose):
-    """在水平相机地平线下提取有色车体，严格排除黄网路面与蓝地噪点，从车轮下缘估算车身位置。"""
+def visible_car_observations(image, camera, camera_pose, include_amber=False):
+    """在水平相机地平线下提取有色车体及其主色/车型观测，严格排除黄网路面与蓝地噪点，从车轮下缘估算车身位置。"""
     import cv2
     h, w = image.shape[:2]
     k = camera.intrinsic_matrix
@@ -74,9 +81,19 @@ def visible_car_centers(image, camera, camera_pose):
     red_body = ((hue < 11) | (hue > 158)) & (sat > 115) & (val > 40) & (contrast > 50)
     blue_body = (hue >= 96) & (hue <= 132) & (sat > 165) & (val > 35) & (val < 215) & (contrast > 55)
     green_body = (hue >= 46) & (hue <= 84) & (sat > 55) & (val > 25) & (val < 155) & (contrast > 48)
+    yellow_canopy = (hue >= 14) & (hue <= 40) & (sat >= 80) & (val >= 80)
     cx, cy, yaw = camera_pose
-    centers = []
-    for paint_mask in (red_body, blue_body, green_body):
+    observations = []
+    paint_specs = [
+        ("红色", "轿车", red_body),
+        ("蓝色", "轿车", blue_body),
+        ("绿色", "三轮车", green_body),
+    ]
+    if include_amber:
+        # 蓝底功能区无黄色禁停网格：纳入橙/棕/琥珀色车漆与水马锥桶，避免对橙棕色小轿车视而不见导致正面顶撞。
+        amber_body = (hue >= 10) & (hue <= 26) & (sat > 85) & (val > 35) & (contrast > 50)
+        paint_specs.append(("黄色", "轿车", amber_body))
+    for paint_color, default_cat, paint_mask in paint_specs:
         mask = np.uint8(paint_mask) * 255
         mask[:int(v0) + 4] = 0
         mask[int(h * 0.86):] = 0
@@ -90,14 +107,27 @@ def visible_car_centers(image, camera, camera_pose):
             depth = camera.position.z * fy / (y + bh + max(1, bh * 0.12) - v0)
             if not 2.5 <= depth <= 14.0 or not 0.95 <= bw * depth / fx <= 5.5:
                 continue
+            category = default_cat
+            if paint_color == "绿色":
+                top_band = yellow_canopy[max(0, y - bh):min(h, y + max(2, bh // 2)), max(0, x):min(w, x + bw)]
+                category = "三轮车" if top_band.size and float(np.mean(top_band)) > 0.08 else "轿车"
             right = (x + bw / 2 - u0) * depth / fx
             depth += 0.8
-            centers.append((cx + depth * math.cos(yaw) + right * math.sin(yaw),
-                            cy + depth * math.sin(yaw) - right * math.cos(yaw)))
-    return centers
+            observations.append((
+                cx + depth * math.cos(yaw) + right * math.sin(yaw),
+                cy + depth * math.sin(yaw) - right * math.cos(yaw),
+                paint_color,
+                category,
+            ))
+    return observations
 
 
-def inspection_corridor(image, cam):
+def visible_car_centers(image, camera, camera_pose):
+    """兼容接口：返回水平相机中可见有色车体的地面中心坐标列表。"""
+    return [(ox, oy) for ox, oy, _, _ in visible_car_observations(image, camera, camera_pose)]
+
+
+def inspection_corridor(image, cam, include_amber=False):
     """由相机地平线与轮缘估计前方 12m 内通道车身。返回可见性及最近车体相对位置。"""
     import cv2
     h, w = image.shape[:2]
@@ -120,6 +150,9 @@ def inspection_corridor(image, cam):
     blue_body = (hue >= 95) & (hue <= 133) & (sat > 162) & (val > 30) & (val < 215) & (contrast > 52)
     green_body = (hue >= 46) & (hue <= 84) & (sat > 55) & (val > 25) & (val < 155) & (contrast > 45)
     body = red_body | blue_body | green_body
+    if include_amber:
+        amber_body = (hue >= 10) & (hue <= 26) & (sat > 85) & (val > 35) & (contrast > 48)
+        body = body | amber_body
     yy, xx = np.indices(val.shape)
     distance = cam.position.z * fy / np.maximum(1.0, top + 2 * yy - v0)
     right = distance * (2 * xx - u0) / fx
@@ -178,10 +211,10 @@ def read_sticker_features(image, box):
         return "未知"
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     hue, sat, val = cv2.split(hsv)
-    red = float(np.mean((sat > 85) & (val > 35) & ((hue < 13) | (hue > 146))))
+    red = float(np.mean((sat > 85) & (val > 35) & ((hue < 11) | (hue > 148))))
     blue = float(np.mean(_rich_blue_mask(hue, sat, val)))
     green = float(np.mean((hue >= 36) & (hue <= 88) & (sat > 42) & (val > 22) & (val < 190)))
-    yellow = float(np.mean((hue >= 15) & (hue <= 36) & (sat > 85) & (val > 65)))
+    yellow = float(np.mean((hue >= 11) & (hue <= 36) & (sat > 80) & (val > 32)))
     # 若检出连续的红/绿/黄暖色车漆，优先于蓝色背景判定。
     colors = {"红色": red, "绿色": green, "黄色": yellow}
     painted = max(colors, key=colors.get)
@@ -294,7 +327,7 @@ def visible_open_cabin(image, box):
     import cv2
     x0, y0, x1, y1 = map(int, box)
     span = x1 - x0
-    if span < 8:
+    if span < 6:
         return False
     if y0 >= image.shape[0] * 0.525:
         # 三轮车后部白字常印在黄篷后片，黄料位于字样周边，绿车身紧邻其下。
@@ -330,9 +363,9 @@ def visible_open_cabin(image, box):
         sedan_blue = float(np.mean(_rich_blue_mask(lh, ls, lv)))
         if sedan_red > 0.12:
             return False
-    # 阳光下三轮车黄白顶篷饱和度可低至 26，宽度显著超过上方小编号牌（>=1.9*span）。
+    # 阳光或阴影下三轮车黄白顶篷饱和度可低至 26、亮度可低至 72，宽度显著超过上方小编号牌（>=1.85*span）。
     band_h = max(4, min(frame.shape[0], int(0.55 * span)))
-    canopy_mask = (hue[:band_h] >= 12) & (hue[:band_h] <= 48) & (sat[:band_h] >= 26) & (val[:band_h] >= 105)
+    canopy_mask = (hue[:band_h] >= 12) & (hue[:band_h] <= 48) & (sat[:band_h] >= 26) & (val[:band_h] >= 72)
     canopy_width = float(np.max(np.sum(canopy_mask, axis=1))) / span
     if canopy_width < 1.85:
         return False
@@ -357,7 +390,7 @@ def visible_sedan(image, box, paint):
     x0, y0, x1, y1 = map(int, box)
     bw = x1 - x0
     bh = y1 - y0
-    if bw < 9 or paint not in ("红色", "蓝色"):
+    if bw < 7 or paint not in ("红色", "蓝色"):
         return False
     cx = (x0 + x1) // 2
     h, w = image.shape[:2]
@@ -476,26 +509,47 @@ class LiveStickerObservations:
             camera_yaw = local_yaw
         return cx, cy, camera_yaw
 
-    def update_parked_bodies(self, image, cam, pose):
-        """在主循环低延迟更新可见停放车身，供避障路径及时绕行。"""
+    def update_parked_bodies(self, image, cam, pose, moving_xy=()):
+        """在主循环低延迟更新可见停放车身及主色/车型投票，供避障路径绕行与违规车优先补拍；自动剔除动态车辆投影避免生成幽灵静态障碍。"""
         parking_regions = [r for r in self.regions if r.type.value in (0, 1, 2)]
         if not parking_regions:
             return
         cx, cy, camera_yaw = self._camera_world_pose(cam, pose)
-        for ox, oy in visible_car_centers(image, cam, (cx, cy, camera_yaw)):
+        is_func = any(r.type.value == 2 for r in parking_regions)
+        for ox, oy, color, category in visible_car_observations(image, cam, (cx, cy, camera_yaw), include_amber=is_func):
             if not any(point_in_convex_polygon(ox, oy, self.polygons[r.id]) for r in parking_regions):
+                continue
+            if moving_xy and any(math.hypot(ox - mx, oy - my) < 4.8 for mx, my in moving_xy):
                 continue
             near = min(self.parked_bodies, key=lambda b: math.hypot(b.pos_x - ox, b.pos_y - oy), default=None)
             if near is None or math.hypot(near.pos_x - ox, near.pos_y - oy) > 3.2:
                 if len(self.parked_bodies) < 24:
-                    self.parked_bodies.append(SurveyObstacle(ox, oy, length=2.8, width=1.8))
+                    body = SurveyObstacle(ox, oy, length=3.4 if is_func else 2.8, width=2.4 if is_func else 1.8)
+                    body.color_counts[color] += 1
+                    body.category_counts[category] += 1
+                    self.parked_bodies.append(body)
             else:
                 near.observations += 1
+                near.color_counts[color] += 1
+                near.category_counts[category] += 1
                 weight = 1 / min(near.observations, 8)
                 near.pos_x += weight * (ox - near.pos_x)
                 near.pos_y += weight * (oy - near.pos_y)
 
-    def observe(self, readings, cameras, pose, frames):
+    def is_body_rule_suspect(self, body):
+        """按已解析的功能区官方规则判定该车身观测是否属于潜在违规对象（完全规则驱动，无硬编码）。"""
+        if not self.rules:
+            return False
+        color, category = body.dominant_color_and_category()
+        if color == "未知" and category == "未知":
+            return False
+        probe = ObservedParkedVehicle(
+            "PROBE", body.pos_x, body.pos_y, 0.0, 4.6, 1.85,
+            sticker_color=color, vehicle_category=category,
+        )
+        return any(is_vehicle_violating_zone_rule(probe, rule) for rule in self.rules.values())
+
+    def observe(self, readings, cameras, pose, frames, moving_xy=()):
         for cam_id, lines in readings:
             cam = cameras.get(cam_id)
             if cam is None:
@@ -504,7 +558,7 @@ class LiveStickerObservations:
             h, w = image.shape[:2]
             cx, cy, camera_yaw = self._camera_world_pose(cam, pose)
             K = cam.intrinsic_matrix
-            self.update_parked_bodies(image, cam, pose)
+            self.update_parked_bodies(image, cam, pose, moving_xy=moving_xy)
             for region in self.regions:
                 if region.type.value != 0:
                     continue
@@ -655,6 +709,16 @@ class LiveStickerObservations:
                 continue
             support = (len(track.rays), len(track.ground_points), 1 if (dominant_len and len(tail) == dominant_len) else 0)
             resolved.append((support, tag, track, point))
+        def _dominant_attr(tr):
+            known_c = [c for c in tr.colors if c != "未知"]
+            col = max(set(known_c), key=known_c.count) if known_c else "未知"
+            known_k = [c for c in tr.categories if c != "未知"]
+            if known_k and known_k.count("三轮车") >= max(1, math.ceil(0.35 * len(known_k))):
+                cat = "三轮车"
+            else:
+                cat = max(set(known_k), key=known_k.count) if known_k else "未知"
+            return col, cat
+
         resolved.sort(key=lambda item: item[0], reverse=True)
         deduped = []
         for support, tag, track, point in resolved:
@@ -670,6 +734,23 @@ class LiveStickerObservations:
                     continue
             if point is not None and any(p2 is not None and math.dist(point, p2) < 2.4 for _, _, _, p2 in deduped):
                 continue
+            if self.rules and not restricted and point is not None and len(track.rays) == 1:
+                # 宽阔功能区中，同一车顶牌从相反视角投影可能偏移 3~4m；同色同类的单帧弱读数若落在多视点已确认车体 4.8m 内，视为同一车误读并抑制。
+                col, cat = _dominant_attr(track)
+                is_ghost = False
+                for _, _, other_track, other_point in deduped:
+                    if other_point is None or len(other_track.rays) < 2:
+                        continue
+                    if math.dist(point, other_point) >= 4.8:
+                        continue
+                    o_col, o_cat = _dominant_attr(other_track)
+                    same_col = (col == "未知" or o_col == "未知" or col == o_col)
+                    same_cat = (cat == "未知" or o_cat == "未知" or cat == o_cat)
+                    if same_col and same_cat:
+                        is_ghost = True
+                        break
+                if is_ghost:
+                    continue
             deduped.append((support, tag, track, point))
         for _, tag, track, point in deduped:
             if not self.regions:

@@ -221,3 +221,96 @@ def test_inspection_points_sweeps_wide_and_narrow_gap_restricted_zones():
     pts_rot = inspection_points([normal, restricted_rot], (0.0, 0.0))
     interior_rot = [p for p in pts_rot if math.hypot(p[0] - 26.2, p[1] - 23.5) < 17.0]
     assert len(interior_rot) >= 4
+
+
+def test_public_obstacle_hazard_yields_to_crossing_moving_car():
+    from scripts.run_vla_live import _public_obstacle_hazard
+
+    crossing_car = NS(
+        id=1, type=NS(name="CAR"),
+        pos_x=6.0, pos_y=4.0, vel_x=0.0, vel_y=-4.0,
+        length=4.6, width=2.0, ori_z=90.0,
+    )
+    slot = NS(
+        id=2, type=NS(name="PARKING_SLOT"),
+        pos_x=3.0, pos_y=0.0, vel_x=0.0, vel_y=0.0,
+        length=5.5, width=2.5, ori_z=0.0,
+    )
+    clearance, is_moving, statics, dyn_keepouts, evade, _ = _public_obstacle_hazard([crossing_car, slot], 0.0, 0.0, 0.0, 2.5)
+    assert is_moving is True
+    assert clearance is not None and clearance <= 6.0
+    assert statics == []
+    assert len(dyn_keepouts) == 3
+    assert evade is None  # 穿越前方 6m 处，停在原地 (0,0) 安全，无需侧向逃逸
+
+    # 侧方直冲车身（即使 SDK vel_x=vel_y=0，通过相邻帧差分测出真实来车速度，触发垂直于来车射线的逃逸向量）
+    cache = {}
+    ram_t0 = NS(id=9, type=NS(name="CAR"), pos_x=0.0, pos_y=10.0, vel_x=0.0, vel_y=0.0, length=4.6, width=2.0, ori_z=90.0)
+    ram_t1 = NS(id=9, type=NS(name="CAR"), pos_x=0.0, pos_y=9.6, vel_x=0.0, vel_y=0.0, length=4.6, width=2.0, ori_z=90.0)
+    _public_obstacle_hazard([ram_t0], 0.0, 0.0, 0.0, 0.0, obs_velocity_cache=cache, now_t=1.0)
+    _, is_moving_ram, _, _, evade_ram, _ = _public_obstacle_hazard([ram_t1], 0.0, 0.0, 0.0, 0.0, obs_velocity_cache=cache, now_t=1.1)
+    assert is_moving_ram is True
+    assert evade_ram is not None and abs(evade_ram[0]) > 0.7
+
+    static_cone = NS(
+        id=3, type=NS(name="CONE"),
+        pos_x=8.0, pos_y=0.5, vel_x=0.0, vel_y=0.0,
+        length=1.0, width=1.0, ori_z=0.0,
+    )
+    clearance2, is_moving2, statics2, _, evade2, _ = _public_obstacle_hazard([static_cone], 0.0, 0.0, 0.0, 2.0)
+    assert is_moving2 is False
+    assert clearance2 is not None and clearance2 < 10.5
+    assert len(statics2) == 1
+    assert evade2 is None
+
+
+def test_functional_zone_ghost_dedup_and_rule_suspect_priority():
+    from src.multimodal.violation_engine import parse_functional_zone_rule
+    from src.perception.live_sticker_observations import LiveStickerObservations, SurveyObstacle
+
+    zone = NS(id="fn", type=RegionType.FUNCTION_ZONE, pos_x=0.0, pos_y=0.0, ori_z=0.0, width=50.0, length=50.0)
+    tracker = LiveStickerObservations([zone])
+    tracker.rules["R01"] = parse_functional_zone_rule("R01", "不允许红色小轿车")
+    tracker.rules["R02"] = parse_functional_zone_rule("R02", "禁止三轮车")
+    tracker.rule_regions["R01"] = zone.id
+    tracker.rule_regions["R02"] = zone.id
+
+    # 1) 同体单帧重影（C-07 距离 4 视点 C-01 仅 3.6m，同绿三轮车）应被抑制
+    tr1 = tracker.tracks["C-01"]
+    tr1.rays = [(25.0, -4.0, 2.3), (24.0, -3.0, 2.2), (22.0, 5.0, -1.8), (15.0, 2.0, -0.2)]
+    tr1.ground_points = [(20.3, 1.2), (19.9, 1.0), (20.8, 1.3)]
+    tr1.colors = ["绿色", "绿色", "绿色", "绿色"]
+    tr1.categories = ["三轮车", "三轮车", "三轮车", "三轮车"]
+    tr1.confidences = [0.92, 0.90, 0.89, 0.91]
+
+    ghost = tracker.tracks["C-07"]
+    ghost.rays = [(13.0, -5.0, 0.7)]
+    ghost.ground_points = [(17.4, -1.1)]
+    ghost.colors = ["绿色"]
+    ghost.categories = ["三轮车"]
+    ghost.confidences = [0.80]
+
+    red_car = tracker.tracks["C-05"]
+    red_car.rays = [(-12.0, 18.0, -2.5)]
+    red_car.ground_points = [(-18.9, 14.8)]
+    red_car.colors = ["红色"]
+    red_car.categories = ["轿车"]
+    red_car.confidences = [0.85]
+
+    _, violations = tracker.reports()
+    assert violations["R02"] == ["C-01"]
+    assert violations["R01"] == ["C-05"]
+
+    # 2) 车身视觉色别规则疑似优先级：红车/三轮车应命中疑似违规，蓝车不命中
+    b_red = SurveyObstacle(-15.0, 14.0, observations=50)
+    b_red.color_counts["红色"] = 45
+    b_red.category_counts["轿车"] = 45
+    b_blue = SurveyObstacle(10.0, -15.0, observations=80)
+    b_blue.color_counts["蓝色"] = 80
+    b_blue.category_counts["轿车"] = 80
+    b_tri = SurveyObstacle(18.0, 1.0, observations=60)
+    b_tri.color_counts["绿色"] = 50
+    b_tri.category_counts["三轮车"] = 50
+    assert tracker.is_body_rule_suspect(b_red) is True
+    assert tracker.is_body_rule_suspect(b_tri) is True
+    assert tracker.is_body_rule_suspect(b_blue) is False
