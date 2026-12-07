@@ -1073,8 +1073,10 @@ def run_session(api, static, engine=None):
                         finish=re.search(r"km[/／]h|公里[/／]小时|千米每小时",text, re.I)
                         if finish:
                             text=text[:finish.end()]
+                        # 修正低清招牌“并且”缺底横被误识为“并目”的常见字形混淆。
+                        text = text.replace("并目", "并且")
                         candidate=split_traffic_instruction(text)
-                        quality = (20 if finish else 0) + min(80,len(text))
+                        quality = (20 if finish else 0) + min(80,len(text)) + (5 if "并且" in text else 0)
                         # 更近的一帧认出完整时间词时，直接选中那一帧的原句。
                         if candidate.time_text and text.startswith(candidate.time_text):
                             quality+=15
@@ -1099,9 +1101,8 @@ def run_session(api, static, engine=None):
                                 target,current_path=entrance_path((x,y),building,static.vla_extension.buildings,candidate.location_text)
                                 base_door=target
                                 if base_door:
-                                    door_yaw=-math.radians(building.ori_z)
-                                    # 在门前中心附近依次核验近侧、远侧门前位置，范围受8m目标区域约束。
-                                    door_probes=[(base_door[0]+s*math.cos(door_yaw),base_door[1]+s*math.sin(door_yaw)) for s in (3.0,5.5)]
+                                    # 在门前中心沿当前行驶前进方向依次核验近侧、远侧门前位置，避免背向调头顶撞台阶。
+                                    door_probes=[3.0, 5.5]
                             print(f"[相机文本] {camera} {text} 目标={target}",flush=True)
             if frames and future is None and elapsed >= next_photo:
                 snap_dyn_xy = tuple(
@@ -1717,8 +1718,14 @@ def run_session(api, static, engine=None):
                         for frame in frames:
                             cv2.imencode(".jpg", frame.frame)[1].tofile(str(folder / f"vla_{prefix}_park_cam{frame.id}.jpg"))
                         saved_door_view = True
-                if door_probes and elapsed - stationary_since >= 6.0 and visual_goal is None:
-                    target = door_probes.pop(0)
+                if door_probes and elapsed - stationary_since >= 6.0 and visual_goal is None and base_door and active_building:
+                    probe_step = door_probes.pop(0)
+                    door_yaw = -math.radians(active_building.ori_z)
+                    ahead_sign = 1.0 if (math.cos(yaw) * math.cos(door_yaw) + math.sin(yaw) * math.sin(door_yaw)) >= 0.0 else -1.0
+                    target = (
+                        base_door[0] + ahead_sign * probe_step * math.cos(door_yaw),
+                        base_door[1] + ahead_sign * probe_step * math.sin(door_yaw),
+                    )
                     current_path = resample_polyline([(x, y), target])
                     dist = math.dist((x, y), target)
                     stationary_since = None

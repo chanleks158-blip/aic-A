@@ -1,9 +1,9 @@
 # PROJECT_STATUS.md — Team_A 跨会话实时状态与断点还原台账
 
-- **最后更新时间**：2026-12-05 19:10 (UTC+8)
+- **最后更新时间**：2026-12-08 00:23 (UTC+8)
 - **队伍标识**：`TEAM_ID = Team_A`（独立完整参赛队伍，物理隔离在 `E:\反重力\Team_A`）
 - **外部场景数据**：`E:\AIC2026_MetaCar_Data\scenes`（37 个必下场景纯净落盘 E 盘，NTFS 联接挂载）
-- **初赛终版封存（Git Tag）**：`preliminary-final-20261205`（已确认初赛不涉及《港口迷雾》，初赛全集 35 项原版 + 10/10 新增泛化变体全员 ≥90% + 原版 M-01/M-02/M-03 零回归复测封存终版；另保留 `checkpoint-final-all-90pct-zero-regression-20261205`、`checkpoint-all-90pct-generalization-20261205`、`checkpoint-generalization-v2-20261205`、`checkpoint-vla-03-772-900-baseline`、`checkpoint-vla-03-691-750-baseline`、`checkpoint-generalization-20261205`、`checkpoint-35of36-deliverable`、`checkpoint-c05-2076`、`checkpoint-12of12-fullscore`）
+- **初赛终版封存（Git Tag）**：`preliminary-final-20261208`（已补测 `M-01-II = 1000.00`，初赛全集 35 项原版 + **11 / 11** 新增泛化变体全员 ≥90% + 原版 M-01/M-02/M-03 零回归复测封存终版；另保留 `preliminary-final-20261205`、`checkpoint-final-all-90pct-zero-regression-20261205`、`checkpoint-all-90pct-generalization-20261205`、`checkpoint-generalization-v2-20261205`、`checkpoint-vla-03-772-900-baseline`、`checkpoint-vla-03-691-750-baseline`、`checkpoint-generalization-20261205`、`checkpoint-35of36-deliverable`、`checkpoint-c05-2076`、`checkpoint-12of12-fullscore`）
   - 统一运行入口：`python main.py`（自动覆盖 27 单项 + 5 连续 + 3 VLA），多车协同：`python main.py --mode logistics`；一键生成匿名提交包：`python scripts/build_deliverable.py`（输出 `submission/frozen/code/` 与 `code_deliverable.zip`）。
   - 比对基线可用 `git diff checkpoint-c05-2076`。如需运行旧版，先在本队目录内创建独立副本，保留当前版本与实测记录。
 
@@ -40,6 +40,7 @@
 | C-04 | 连续场景4 | **1587.95** | 767.09 | `experiments/runs/live_平行车道泊车_20261204_104402.csv` | `logs/aic-gui-20261203/C-04-103058.result.png` |
 | C-05 | 连续场景5 | **2076.20** | 1054.27 | `experiments/runs/live_垂直车道泊车_20261204_160041.csv` | 平台实测确认（排行榜第 15 名；旧图 `logs/aic-gui-20261203/C-05-131326.result.png` 为 1660.00） |
 | M-01 | 文本导航与规范停车任务 | **1000.00** | 34.06 | `experiments/runs/live_vla_20261204_024202.csv` | `logs/aic-gui-20261203/M-01-024148.result.png` |
+| M-01-II | 文本导航与规范停车任务（二） | **1000.00** | 54.55 | `experiments/runs/live_vla_20261208_001822.csv` | `logs/aic-gui-20261203/M-01-II-001925.result.png`（0 告警，停车误差 0.03m；另保留同题楼门子变体 945.56 归档） |
 | M-01-III | 文本导航与规范停车任务（三） | **1000.00** | 42.86 | `experiments/runs/live_vla_20261205_015839.csv` | `logs/aic-gui-20261203/M-01-III-015818.result.png` |
 | M-01-R2 | 文本导航与规范停车任务 | **1000.00** | 49.11 | `experiments/runs/live_vla_20261205_033708.csv` | `logs/aic-gui-20261203/M-01-R2-033655.result.png` |
 | M-01-IV | 文本导航与规范停车04 | **1000.00** | 64.69 | `experiments/runs/live_vla_20261205_123137.csv` | `logs/aic-gui-20261203/M-01-IV-123242.result.png` |
@@ -56,12 +57,13 @@
 | PORT | 港口迷雾 | **90.00** | 338.91 | — | `logs/aic-gui-20261203/PORT-035635.result.png`（客户端确认仍为 v11，未更新为新泛化题） |
 <!-- aic-gui-results-end -->
 
-## 新下载场景泛化验收（2026-12-05，10 / 10 全员 ≥ 90%）
+## 新下载场景泛化验收（2026-12-05 ~ 12-08，11 / 11 全员 ≥ 90%）
 
 以下成绩均来自本队元动力客户端「测试结束」截图，未把离线推算写入成绩。
 
 | 场景 | 客户端结果 | 证据 | 结论 |
 | --- | ---: | --- | --- |
+| 文本导航与规范停车任务（二） | **1000.00** | `final/文本导航与规范停车任务（二）_M-01-II_1000分/M-01-II-001925.result.png` | 补测满分归档（100%，0 告警，`0.03m`；并修复楼门前移复核方向与低清 `并目→并且`） |
 | 停车区违规检测任务（二） | **1000.00** | `final/停车区违规检测任务（二）_M-02-II_1000分/M-02-II-012326.result.png` | 宽幅禁停区泛化满分归档（100%） |
 | 功能区合规检测任务（二） | **1000.00** | `final/功能区合规检测任务（二）_M-03-II_1000分/M-03-II-131230.result.png` | 规则疑似车视觉优先补巡 + 单视点重影去重，由 333.33 升级至 **1000.00 满分归档（100%）** |
 | 文本导航与规范停车任务（三） | **1000.00** | `final/文本导航与规范停车任务（三）_M-01-III_1000分/M-01-III-015818.result.png` | 泛化满分归档（100%） |
